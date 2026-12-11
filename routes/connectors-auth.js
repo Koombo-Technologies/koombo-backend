@@ -51,6 +51,9 @@ function buildPublicUser(connector, seller = null) {
     role: seller ? 'seller' : 'connector',
     status: seller?.status || connector.status || 'active',
     referralCode: connector.referralCode || '',
+    minimumWithdrawalAmount: connector.minimumWithdrawalAmount || 100,
+    mobileMoneyNumber: connector.mobileMoneyNumber || '',
+    mobileMoneyNetwork: connector.mobileMoneyNetwork || '',
     profile,
   };
 }
@@ -80,13 +83,15 @@ router.post('/google', async (req, res) => {
     const email = identity.email;
     const fullName = identity.fullName || 'Koombo User';
 
-    let connector = await ConnectorProfile.findOne({ email }).exec();
+    let connector = await ConnectorProfile.findOne({
+      $or: [{ googleId: identity.id }, { email }],
+    }).select('+googleId').exec();
     const isNewConnector = !connector;
     if (!connector) {
       for (let attempts = 0; attempts < 5; attempts += 1) {
         const referralCode = `KB-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
         try {
-          connector = await ConnectorProfile.create({ fullName, email, authProvider: 'google', referralCode });
+          connector = await ConnectorProfile.create({ fullName, email, googleId: identity.id, authProvider: 'google', referralCode });
           break;
         } catch (err) {
           if (err?.code !== 11000) throw err;
@@ -94,7 +99,13 @@ router.post('/google', async (req, res) => {
         }
       }
     } else {
+      if (connector.googleId && connector.googleId !== identity.id) {
+        const mismatch = new Error('This Google account is not linked to this connector account.');
+        mismatch.status = 409;
+        throw mismatch;
+      }
       if (identity.fullName && !connector.fullName) connector.fullName = identity.fullName;
+      connector.googleId = identity.id;
       connector.authProvider = connector.passwordHash ? connector.authProvider : 'google';
       await connector.save();
     }
@@ -105,7 +116,7 @@ router.post('/google', async (req, res) => {
     const seller = await Seller.findOne({ $or: [{ connectorProfileId: connector._id }, { email }] }).lean();
     const user = buildPublicUser(connector, seller);
     if (isNewConnector) await sendAuthWelcomeEmail(connector, seller);
-    return res.json({ success: true, token, user, profile: user, connector: { _id: connector._id, fullName: connector.fullName, email: connector.email, referralCode: connector.referralCode } });
+    return res.json({ success: true, token, user, profile: user, connector: user });
   } catch (err) {
     if (err?.status) return res.status(err.status).json({ success: false, error: err.message });
     if (err?.code === 11000) return res.status(409).json({ success: false, error: 'An account already exists for this email.' });
@@ -192,6 +203,17 @@ router.post(['/signup', '/register'], async (req, res) => {
           } else {
             await Referral.create({ referralCode: normalizedReferrerCode, connectorId: referrer._id, businessId: seller._id, convertedAt: new Date() });
           }
+          try {
+            const { sendToConnector } = require('../services/connectorPushService');
+            await sendToConnector(referrer._id, {
+              title: 'New referral registration',
+              body: `${String(fullName).trim()} joined Koombo through your referral link.`,
+              url: '/dashboard?tab=Sellers',
+              tag: `referral-${seller._id}`,
+            });
+          } catch (pushError) {
+            console.warn('[connector-push:referral]', pushError?.message || pushError);
+          }
         }
         connector.sellerId = seller._id;
         await connector.save();
@@ -209,7 +231,8 @@ router.post(['/signup', '/register'], async (req, res) => {
     const sellerToken = seller
       ? jwt.sign({ id: seller._id, email: seller.email, role: 'seller' }, process.env.JWT_SECRET || 'dev-secret', { expiresIn: TOKEN_EXPIRES_IN })
       : undefined;
-    return res.status(201).json({ success: true, user, profile: user, connector: { _id: connector._id, fullName: connector.fullName, referralCode: connector.referralCode, email: connector.email }, ...(seller ? { sellerId: seller._id.toString(), storeUrl: seller.storeUrl, sellerToken } : {}), token });
+    const user = buildPublicUser(connector, seller);
+    return res.status(201).json({ success: true, user, profile: user, connector: { _id: connector._id, fullName: connector.fullName, referralCode: connector.referralCode, email: connector.email, status: connector.status, minimumWithdrawalAmount: connector.minimumWithdrawalAmount }, ...(seller ? { sellerId: seller._id.toString(), storeUrl: seller.storeUrl, sellerToken } : {}), token });
   } catch (err) {
     console.error('[connectors:signup] error', err && err.stack ? err.stack : err);
     res.status(500).json({ success: false, error: 'Unable to create account' });
@@ -238,7 +261,7 @@ router.post('/login', async (req, res) => {
       $or: [{ connectorProfileId: connector._id }, { email: connector.email }],
     }).lean();
     const user = buildPublicUser(connector, seller);
-    return res.json({ success: true, token, user, profile: user, connector: { _id: connector._id, fullName: connector.fullName, email: connector.email, referralCode: connector.referralCode } });
+    return res.json({ success: true, token, user, profile: user, connector: user });
   } catch (err) {
     console.error('[connectors:login] error', err && err.stack ? err.stack : err);
     res.status(500).json({ success: false, error: 'Unable to login' });
@@ -262,7 +285,7 @@ router.get('/me', async (req, res) => {
       $or: [{ connectorProfileId: connector._id }, { email: connector.email }],
     }).lean();
     const user = buildPublicUser(connector, seller);
-    return res.json({ success: true, user, profile: user, connector: { _id: connector._id, fullName: connector.fullName, email: connector.email, referralCode: connector.referralCode, status: connector.status } });
+    return res.json({ success: true, user, profile: user, connector: user });
   } catch (err) {
     console.error('[connectors:me] error', err && err.stack ? err.stack : err);
     res.status(500).json({ success: false, error: 'Unable to fetch profile' });

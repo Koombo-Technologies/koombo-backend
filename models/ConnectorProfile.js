@@ -18,6 +18,7 @@ const connectorProfileSchema = new mongoose.Schema({
   payoutDetailsLastUpdatedAt: { type: Date },
   status: { type: String, enum: ['active', 'disabled'], default: 'active' },
   authProvider: { type: String, enum: ['local','google'], default: 'local' },
+  googleId: { type: String, trim: true, unique: true, sparse: true, select: false },
   createdAt: { type: Date, default: Date.now },
   updatedAt: { type: Date, default: Date.now },
 });

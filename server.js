@@ -17,7 +17,6 @@ const dotenv = require('dotenv');
 const rateLimit = require('express-rate-limit');
 const helmet = require('helmet');
 const compression = require('compression');
-const cookieParser = require('cookie-parser');
 const crypto = require('crypto');
 const upload = require('./middleware/upload');
 const cloudinary = require('./config/cloudinary');
@@ -83,9 +82,6 @@ const allowedOrigins = [
 
   'https://unimart-backend-f4ss.onrender.com',
   'https://unimart-backend-2.onrender.com',
-  'https://koomboapp.com',
-  'https://www.koomboapp.com',
-  'https://koombo-back.onrender.com',
 ];
 
 const uniqueAllowedOrigins = [
@@ -177,9 +173,6 @@ app.use(
     parameterLimit: 1000,
   })
 );
-
-// Parse HTTP-only auth cookies used by seller, connector, and buyer sessions.
-app.use(cookieParser());
 
 // Reject MongoDB operator injection in JSON bodies and query strings
 // (e.g. {"email":{"$gt":""}}) while leaving legitimate string content
@@ -2756,8 +2749,11 @@ app.post(
           };
 
           const listingData = {
-                                                                                                                                                         sellerName:
+            sellerName:
               sellerCQ.fullName,
+
+            sellerEmail:
+              sellerCQ.email,
 
             sellerPhone:
               sellerCQ.phone,
@@ -2766,9 +2762,12 @@ app.post(
               sellerCQ.location,
 
             businessName:
-             
+                          
+              
+              
+              
               sellerCQ.businessName ||
-              sellerCQ.fullName,
+              '',
 
             title:
               draft.name,
@@ -2778,7 +2777,11 @@ app.post(
               '',
 
             category:
-              normalizeCategory(draft.category) || 'Other',
+              draft.category
+
+                ? normalizeCategory(
+                    draft.category                  )
+                : 'Other',
 
             price:
               Number(
@@ -3361,7 +3364,6 @@ app.post(
             );
 
             return res.json({
-              success: true,
             });
           }
         } catch (e) {
@@ -4058,7 +4060,7 @@ app.get(
         const authSeller = await sellerAuth.authenticate(req);
         if (authSeller) {
           req.seller = authSeller;
-          if (String(req.seller._id) !== String(sellerId)) {
+          if (String(req.seller._id) !== String(body.sellerId)) {
             return res.status(403).json({ success: false, error: 'You cannot access these seller listings.' });
           }
         }
@@ -5960,14 +5962,8 @@ process.on(
 process.on(
   'uncaughtException',
   (err) => {
-    if ( isPortConflictError(err)) {
-      handlePortConflict(err);
-      return;
-    }
-
     console.error(
       '❌ Uncaught exception:',
-     
       err &&
         err.stack
         ? err.stack

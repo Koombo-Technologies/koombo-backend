@@ -497,16 +497,24 @@ async function getReferralAnalytics(connector, range) {
   ] };
   const referrals = await Seller.find(referralFilter).sort({ createdAt: -1 }).limit(10)
     .select('fullName businessName status createdAt').lean();
-  const rangeDays = ({ '7d': 7, '30d': 30, '90d': 90 })[range] || 7;
+  const rangeDays = ({ '7d': 7, '30d': 30, '90d': 90, '365d': 365 })[range] || 7;
   const startDate = new Date();
   startDate.setDate(startDate.getDate() - rangeDays + 1);
   startDate.setHours(0, 0, 0, 0);
-  const [rangeReferrals, totalReferrals, referralsInRange] = await Promise.all([
+  const [rangeReferrals, rangeCommissions, totalReferrals, referralsInRange] = await Promise.all([
     Seller.aggregate([
       { $match: { ...referralFilter, createdAt: { $gte: startDate } } },
       { $group: {
         _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } },
         count: { $sum: 1 },
+      } },
+      { $sort: { _id: 1 } },
+    ]),
+    CommissionLedger.aggregate([
+      { $match: { connectorId: connector._id, transactionType: { $regex: '^commission_' }, createdAt: { $gte: startDate } } },
+      { $group: {
+        _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } },
+        amount: { $sum: { $cond: [{ $gt: ['$amount', 0] }, '$amount', 0] } },
       } },
       { $sort: { _id: 1 } },
     ]),
@@ -519,6 +527,7 @@ async function getReferralAnalytics(connector, range) {
     referralsInRange,
     rangeDays,
     referralsByDate: rangeReferrals.map(({ _id, count }) => ({ date: _id, count })),
+    earningsByDate: rangeCommissions.map(({ _id, amount }) => ({ date: _id, amount: Number(amount || 0) })),
     recentActivity: referrals.map((seller) => ({
       id: seller._id,
       type: 'seller_signup',
@@ -695,5 +704,49 @@ router.post('/', (req, res, next) => {
 function generateReferralCode() {
   return 'KB-' + Math.random().toString(36).slice(2, 9).toUpperCase();
 }
+
+router.get('/:id/push/vapid-public-key', async (req, res) => {
+  try {
+    if (!authorizeConnector(req, res)) return;
+    return res.json({ success: true, publicKey: process.env.VAPID_PUBLIC_KEY || '', configured: Boolean(process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: 'Unable to load push configuration' });
+  }
+});
+
+router.post('/:id/push/subscription', async (req, res) => {
+  try {
+    if (!authorizeConnector(req, res)) return;
+    const ConnectorPushSubscription = require('../models/ConnectorPushSubscription');
+    const subscription = req.body?.subscription || req.body;
+    const endpoint = String(subscription?.endpoint || '').trim();
+    const p256dh = String(subscription?.keys?.p256dh || '').trim();
+    const auth = String(subscription?.keys?.auth || '').trim();
+    if (!endpoint || !p256dh || !auth) return res.status(400).json({ success: false, error: 'Valid push subscription is required' });
+
+    await ConnectorPushSubscription.findOneAndUpdate(
+      { connectorId: req.params.id, endpoint },
+      { $set: { connectorId: req.params.id, endpoint, keys: { p256dh, auth }, expirationTime: subscription.expirationTime ? new Date(subscription.expirationTime) : null, userAgent: String(req.header('user-agent') || '').slice(0, 300), updatedAt: new Date() }, $setOnInsert: { createdAt: new Date() } },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    );
+    return res.status(201).json({ success: true });
+  } catch (err) {
+    console.error('[connector-push:subscribe]', err?.stack || err);
+    return res.status(500).json({ success: false, error: 'Unable to save push subscription' });
+  }
+});
+
+router.delete('/:id/push/subscription', async (req, res) => {
+  try {
+    if (!authorizeConnector(req, res)) return;
+    const ConnectorPushSubscription = require('../models/ConnectorPushSubscription');
+    const endpoint = String(req.body?.endpoint || '').trim();
+    const filter = endpoint ? { connectorId: req.params.id, endpoint } : { connectorId: req.params.id };
+    await ConnectorPushSubscription.deleteMany(filter);
+    return res.json({ success: true });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: 'Unable to remove push subscription' });
+  }
+});
 
 module.exports = router;

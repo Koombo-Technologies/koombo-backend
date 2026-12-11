@@ -1,9 +1,15 @@
 const { OAuth2Client } = require('google-auth-library');
 
+const EXISTING_KOOMBO_GOOGLE_CLIENT_ID = '1056311797753-vqmo0datf361288dj742k5fl1jhlkdfb.apps.googleusercontent.com';
+const CONNECTOR_GOOGLE_CLIENT_ID = '948661564298-1v92knm1ok77hqa0a1c56993jh03v5fu.apps.googleusercontent.com';
+
 function getConfiguredGoogleClientIds() {
   return Array.from(new Set([
     process.env.GOOGLE_CLIENT_ID,
     process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID,
+    process.env.CONNECTOR_GOOGLE_CLIENT_ID,
+    EXISTING_KOOMBO_GOOGLE_CLIENT_ID,
+    CONNECTOR_GOOGLE_CLIENT_ID,
   ].map((value) => String(value || '').trim()).filter((value) => value && !/^(?:your_|example|placeholder)/i.test(value))));
 }
 
