@@ -14,6 +14,10 @@ const TOKEN_EXPIRES_IN = '30d';
 const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/unimart';
 const PUSH_NOTIFICATION_CATEGORIES = ['orders', 'messages', 'enquiries', 'productApproval', 'productRejection', 'productSold', 'account', 'announcements'];
 
+function emailPattern(email) {
+  return { $regex: `^${String(email).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' };
+}
+
 function sellerNotificationPreferences(seller) {
   const saved = seller?.notificationPreferences?.toObject?.() || seller?.notificationPreferences || {};
   return Object.fromEntries(PUSH_NOTIFICATION_CATEGORIES.map((category) => [category, saved[category] !== false]));
@@ -151,7 +155,7 @@ router.post('/register', async (req, res) => {
     if (!googleIdentity && password.length < 8) return res.status(400).json({ success: false, error: 'Password must be at least 8 characters.' });
     if (googleIdentity && body.email && String(body.email).trim().toLowerCase() !== email) return res.status(400).json({ success: false, error: 'Use the verified Google email for this account.' });
 
-    const existingSeller = await Seller.findOne({ email }).select('_id').lean();
+    const existingSeller = await Seller.findOne({ email: emailPattern(email) }).select('_id').lean();
     if (existingSeller) return res.status(409).json({ success: false, error: 'A seller account already exists for this email. Sign in to open your dashboard.' });
 
     const referredByCode = String(body.referredByCode || '').trim();
@@ -214,9 +218,16 @@ router.post('/login', async (req, res) => {
     const email = String(req.body?.email || '').trim().toLowerCase();
     const password = String(req.body?.password || '');
     if (!email || !password) return res.status(400).json({ success: false, error: 'Email and password are required.' });
-    const seller = await Seller.findOne({ email }).select('+passwordHash');
-    if (seller?.passwordHash && await bcrypt.compare(password, seller.passwordHash)) {
-      return res.json(sessionPayload(seller));
+    const sellers = await Seller.find({ email: emailPattern(email) }).select('+passwordHash');
+    let matchingSeller = null;
+    for (const candidate of sellers) {
+      if (candidate.passwordHash && await bcrypt.compare(password, candidate.passwordHash)) {
+        matchingSeller = candidate;
+        break;
+      }
+    }
+    if (matchingSeller) {
+      return res.json(sessionPayload(matchingSeller));
     }
 
     // Older seller signups created a ConnectorProfile and a Seller profile.
@@ -224,9 +235,9 @@ router.post('/login', async (req, res) => {
     // connector. Accept that verified password and copy its hash onto Seller
     // so subsequent sign-ins use the seller record directly.
     const ConnectorProfile = require('../models/ConnectorProfile');
-    const connector = await ConnectorProfile.findOne({ email }).select('+passwordHash');
+    const connector = await ConnectorProfile.findOne({ email: emailPattern(email) }).select('+passwordHash');
     if (connector?.passwordHash && await bcrypt.compare(password, connector.passwordHash)) {
-      const linkedSeller = seller || await Seller.findOne({
+      const linkedSeller = await Seller.findOne({
         $or: [{ connectorProfileId: connector._id }, { _id: connector.sellerId }, { email }],
       }).select('+passwordHash');
       if (linkedSeller) {
@@ -237,7 +248,7 @@ router.post('/login', async (req, res) => {
       return res.status(403).json({ success: false, error: 'This email belongs to a connector account without a seller profile. Create a seller account to continue.' });
     }
 
-    if (seller && !seller.passwordHash && (seller.authProvider === 'google' || connector?.authProvider === 'google')) {
+    if ((sellers.some((candidate) => candidate.authProvider === 'google') || connector?.authProvider === 'google') && !matchingSeller) {
       return res.status(401).json({ success: false, error: 'This account uses Google sign-in. Choose “Continue with Google” to sign in.' });
     }
     return res.status(401).json({ success: false, error: 'Invalid email or password.' });
@@ -252,7 +263,7 @@ router.post('/google', async (req, res) => {
     if (!(await ensureDbConnected())) return res.status(503).json({ success: false, error: 'Seller database is unavailable.' });
     const body = req.body || {};
     const identity = await verifyGoogleCredential(String(body.googleIdToken || body.idToken || body.id_token || body.credential || ''));
-    let seller = await Seller.findOne({ email: identity.email }).select('+passwordHash +googleId');
+    let seller = await Seller.findOne({ email: emailPattern(identity.email) }).select('+passwordHash +googleId');
 
     if (!seller) {
       const fullName = String(body.fullName || body.name || identity.fullName || '').trim();

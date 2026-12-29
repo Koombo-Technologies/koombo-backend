@@ -13,6 +13,10 @@ const JWT_SECRET = process.env.CONNECTOR_JWT_SECRET || process.env.JWT_SECRET ||
 const TOKEN_EXPIRES_IN = '30d';
 const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/unimart';
 
+function emailPattern(email) {
+  return { $regex: `^${String(email).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' };
+}
+
 function generateToken(connector) {
   return jwt.sign({ id: connector._id, email: connector.email }, JWT_SECRET, { expiresIn: TOKEN_EXPIRES_IN });
 }
@@ -80,14 +84,14 @@ router.post('/google', async (req, res) => {
     const info = await resp.json();
 
     const email = String(info.email || '').trim().toLowerCase();
-    const fullName = String(info.name || info.full_name || '').trim();
+    const fullName = String(info.name || info.full_name || info.given_name || email.split('@')[0] || '').trim();
     const aud = typeof info.aud === 'string' ? info.aud : String(info.aud || '');
     const expectedAudiences = new Set(configuredClientIds);
     const verifiedEmail = info.email_verified === true || info.email_verified === 'true';
     const validIssuer = !info.iss || ['accounts.google.com', 'https://accounts.google.com'].includes(String(info.iss));
     const expiresAt = Number(info.exp || 0);
     const validExpiry = expiresAt > 0 && expiresAt > Math.floor(Date.now() / 1000);
-    if (!verifiedEmail || !email || !fullName || !info.sub) {
+    if (!verifiedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !fullName || !info.sub) {
       return res.status(400).json({ success: false, error: 'Google account must provide a verified email and name' });
     }
     if (!aud || !expectedAudiences.has(aud)) {
@@ -97,24 +101,31 @@ router.post('/google', async (req, res) => {
       return res.status(401).json({ success: false, error: 'Google sign-in could not verify this account. Please try again.' });
     }
 
-    let connector = await ConnectorProfile.findOne({ email }).exec();
+    let connector = await ConnectorProfile.findOne({ email: emailPattern(email) }).select('+googleId').exec();
     if (!connector) {
       // create with retry for referralCode uniqueness
       let attempts = 0;
       while (attempts < 5) {
         const referralCode = `KB-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
         try {
-          connector = await ConnectorProfile.create({ fullName, email, authProvider: 'google', referralCode });
+          connector = await ConnectorProfile.create({ fullName, email, googleId: String(info.sub), authProvider: 'google', referralCode });
           await enqueueWelcomeEmail({ accountType: 'connector', user: connector.toObject(), model: ConnectorProfile });
           break;
         } catch (err) {
-          // duplicate key? retry
+          if (err?.code === 11000 && err?.keyPattern?.googleId) {
+            return res.status(409).json({ success: false, error: 'This Google account is already linked to another profile.' });
+          }
+          // A referral-code collision is safe to retry; other duplicate keys are not.
+          if (err?.code === 11000 && !err?.keyPattern?.referralCode) throw err;
           attempts += 1;
           if (attempts >= 5) throw err;
         }
       }
     } else {
-      // ensure authProvider set to google
+      if (connector.googleId && connector.googleId !== String(info.sub)) {
+        return res.status(401).json({ success: false, error: 'This Google account is not linked to the connector profile.' });
+      }
+      connector.googleId = String(info.sub);
       connector.authProvider = 'google';
       await connector.save();
     }
@@ -143,6 +154,9 @@ router.post(['/signup', '/register'], async (req, res) => {
     if (!dbOk) return res.status(500).json({ success: false, error: 'Database unavailable' });
 
     const normalizedEmail = String(email).trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+      return res.status(400).json({ success: false, error: 'Enter a valid email address.' });
+    }
     const normalizedUsername = username ? String(username).trim() : '';
     const normalizedReferrerCode = referredByCode || referralCode ? String(referredByCode || referralCode).trim() : '';
     let referrer = null;
@@ -151,17 +165,15 @@ router.post(['/signup', '/register'], async (req, res) => {
       if (!referrer) return res.status(400).json({ success: false, error: 'Invalid seller invite code' });
     }
 
-    if (businessName && await Seller.exists({ email: normalizedEmail })) {
+    if (businessName && await Seller.exists({ email: emailPattern(normalizedEmail) })) {
       return res.status(409).json({ success: false, error: 'A seller account already exists for this email address.' });
     }
 
-    // `username: undefined` in a query matches documents where the field is
-    // missing, so only query on username when one was actually provided.
-    const orConditions = [{ email: normalizedEmail }];
-    if (normalizedUsername) orConditions.push({ username: normalizedUsername });
-
-    const existing = await ConnectorProfile.findOne({ $or: orConditions });
-    if (existing) return res.status(409).json({ success: false, error: 'Email or username already exists' });
+    const existingEmail = await ConnectorProfile.findOne({ email: emailPattern(normalizedEmail) }).select('_id').lean();
+    if (existingEmail) return res.status(409).json({ success: false, error: 'Email already exists. Sign in to continue.' });
+    if (normalizedUsername && await ConnectorProfile.exists({ username: normalizedUsername })) {
+      return res.status(409).json({ success: false, error: 'Username already exists.' });
+    }
 
     // referralCode has a unique index; retry on the (rare) random collision.
     let connector = null;
@@ -179,7 +191,13 @@ router.post(['/signup', '/register'], async (req, res) => {
         });
       } catch (err) {
         const isDuplicate = err && err.code === 11000;
-        if (!isDuplicate || attempt === 4) throw err;
+        if (isDuplicate && err.keyPattern?.email) {
+          return res.status(409).json({ success: false, error: 'Email already exists. Sign in to continue.' });
+        }
+        if (isDuplicate && err.keyPattern?.username) {
+          return res.status(409).json({ success: false, error: 'Username already exists.' });
+        }
+        if (!isDuplicate || !err.keyPattern?.referralCode || attempt === 4) throw err;
       }
     }
 
@@ -229,6 +247,12 @@ router.post(['/signup', '/register'], async (req, res) => {
     return res.status(201).json({ success: true, user, profile: user, connector: { _id: connector._id, fullName: connector.fullName, referralCode: connector.referralCode, email: connector.email }, ...(seller ? { sellerId: seller._id.toString(), storeUrl: seller.storeUrl, sellerToken } : {}), token });
   } catch (err) {
     console.error('[connectors:signup] error', err && err.stack ? err.stack : err);
+    if (err?.code === 11000 && err?.keyPattern?.email) {
+      return res.status(409).json({ success: false, error: 'Email already exists. Sign in to continue.' });
+    }
+    if (err?.code === 11000 && err?.keyPattern?.username) {
+      return res.status(409).json({ success: false, error: 'Username already exists.' });
+    }
     res.status(500).json({ success: false, error: 'Unable to create account' });
   }
 });
@@ -242,7 +266,7 @@ router.post('/login', async (req, res) => {
     const dbOk2 = await ensureDbConnected();
     if (!dbOk2) return res.status(500).json({ success: false, error: 'Database unavailable' });
 
-    const connector = await ConnectorProfile.findOne({ email: String(email).trim().toLowerCase() });
+    const connector = await ConnectorProfile.findOne({ email: emailPattern(String(email).trim()) });
     if (!connector || !connector.passwordHash) return res.status(401).json({ success: false, error: 'Invalid credentials' });
 
     const ok = await bcrypt.compare(String(password), connector.passwordHash);
