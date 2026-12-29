@@ -9,6 +9,7 @@ const messageSchema = new mongoose.Schema({
   channel: { type: String, enum: ['koombo', 'telegram', 'whatsapp'], default: 'koombo' },
   externalId: { type: String, index: true, sparse: true },
   createdAt: { type: Date, default: Date.now },
+  deliveredAt: { type: Date, default: null },
   readAt: { type: Date, default: null }
 }, { collection: 'messages', timestamps: true });
 

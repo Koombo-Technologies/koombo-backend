@@ -7,7 +7,7 @@
  * through here. There are two ways to obtain a deep link:
  *
  *   POST /api/sellers/telegram/connect            (signed-in seller)
- *   POST /api/sellers/telegram-link/request       (signup, sellerId + email)
+ *   POST /api/sellers/telegram-link/request       (legacy URL, signed-in seller)
  *
  * Both return the same payload, and both are backed by the single-use token
  * flow in telegramLinkService. Status polling is available with or without a
@@ -18,7 +18,6 @@
 const express = require('express');
 const rateLimit = require('express-rate-limit');
 const mongoose = require('mongoose');
-const Seller = require('../models/Seller');
 const { requireSellerAuth, hasSellerAuthorization, authenticate } = require('./seller-auth');
 const {
   issueTelegramConnectLink,
@@ -47,7 +46,6 @@ const statusLimiter = rateLimit({
   legacyHeaders: false,
 });
 
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const NONCE_PATTERN = /^[a-zA-Z0-9_-]{8,64}$/;
 
 function databaseUnavailable() {
@@ -63,57 +61,36 @@ function failure(res, error, fallback) {
 }
 
 /**
- * Resolves the seller for a connect request.
- *
- * A signed-in seller is authoritative. During signup the wizard only has the
- * seller id and the email typed into the form, so that pair must match.
+ * Resolves the seller for a connect request. A signed-in seller is required;
+ * request-body identifiers are only consistency checks, never credentials.
  */
 async function resolveSeller(req) {
   const body = req.body || {};
   const sellerId = String(body.sellerId || '').trim();
   const email = String(body.email || '').trim().toLowerCase().slice(0, 254);
 
-  if (hasSellerAuthorization(req)) {
-    const sessionSeller = await authenticate(req);
-    if (!sessionSeller) {
-      const error = new Error('Your seller session has expired. Sign in again to connect Telegram.');
-      error.status = 401;
-      throw error;
-    }
-    if (sellerId && String(sessionSeller._id) !== sellerId) {
-      const error = new Error('This Telegram connection request does not match your signed-in seller account.');
-      error.status = 403;
-      throw error;
-    }
-    return sessionSeller;
-  }
-
-  if (!sellerId && !email) {
-    const error = new Error('Sign in to connect Telegram, or provide your seller account id.');
-    error.status = 400;
+  if (!hasSellerAuthorization(req)) {
+    const error = new Error('Seller sign-in is required to connect Telegram.');
+    error.status = 401;
     throw error;
   }
-  if (email && !EMAIL_PATTERN.test(email)) {
-    const error = new Error('Enter a valid seller email address.');
-    error.status = 400;
+  const sessionSeller = await authenticate(req);
+  if (!sessionSeller) {
+    const error = new Error('Your seller session has expired. Sign in again to connect Telegram.');
+    error.status = 401;
     throw error;
   }
-
-  const seller = sellerId
-    ? await Seller.findById(sellerId)
-    : await Seller.findOne({ email });
-
-  if (!seller) {
-    const error = new Error('Seller account not found for this Telegram connection request.');
-    error.status = 404;
+  if (sellerId && String(sessionSeller._id) !== sellerId) {
+    const error = new Error('This Telegram connection request does not match your signed-in seller account.');
+    error.status = 403;
     throw error;
   }
-  if (sellerId && email && String(seller.email || '').toLowerCase() !== email) {
+  if (email && String(sessionSeller.email || '').toLowerCase() !== email) {
     const error = new Error('The email does not match this seller account.');
     error.status = 403;
     throw error;
   }
-  return seller;
+  return sessionSeller;
 }
 
 async function connectHandler(req, res) {

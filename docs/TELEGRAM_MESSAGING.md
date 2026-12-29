@@ -57,14 +57,15 @@ Rules enforced by `services/telegramLinkService.js`:
 
 | Entry point | File | Step |
 | --- | --- | --- |
-| Seller signup wizard | `app/components/listing/Lister.tsx` (`/lister`) | step 3 of 5: *Connect Telegram* |
-| Signup (alternate) | `app/components/SellerSignup.tsx` | *Connect a channel* step |
-| Seller dashboard | `app/sellers/[sellerId]/page.tsx` | *Communication → Telegram messaging* |
+| Seller signup wizard | `apps/seller/app/components/listing/Lister.tsx` (`/seller/setup`, `/lister/setup`) | Post-account-creation step: *Get buyer messages on Telegram* |
+| Seller dashboard | `apps/seller/app/seller/dashboard/[sellerId]/page.tsx` | Profile → *Telegram buyer alerts* |
 | Public shop | `app/shop/page.tsx` (`/shop`) | buyer side: browse + message |
 
-The wizard now runs: **details → 7-step product listing → connect Telegram →
-how it works → ready**, so a seller finishes with a submitted listing and a
-connected chat channel.
+The seller setup wizard creates the account before offering Telegram linking,
+so the connect request can use the seller's authenticated session. Linking is
+optional; sellers can continue to the dashboard and connect later from Profile.
+Telegram requires the seller to open the bot and press **Start** to authorize
+the chat; the app cannot link a Telegram account silently.
 
 ## Environment variables
 
@@ -94,8 +95,12 @@ the seller dashboard, so a missed Telegram message is never lost:
   rooms + `message:new` to the buyer room), so the buyer sees it identically
   from either channel. Rate-limited to 30/minute.
 
-The dashboard section *Communication → Buyer messages* polls and refreshes
-after each send. Telegram stays the push channel; this is the web fallback.
+The dashboard has a **Messages** tab that loads the authenticated seller inbox
+and refreshes the conversation list and open thread every four seconds while
+the dashboard is open. Sellers can reply in the web inbox; replies are saved
+and delivered to the buyer through the shared conversation service. The app
+also shows an in-dashboard alert and can opt into browser notifications while
+open. Telegram remains the push channel when sellers close the web app.
 
 ## Security hardening (new)
 

@@ -3,14 +3,21 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const mongoose = require('mongoose');
 const Seller = require('../models/Seller');
+const PushSubscription = require('../models/PushSubscription');
 const { buildSellerStoreUrl } = require('../services/sellerStoreService');
+const { enqueueWelcomeEmail } = require('../services/emailRouter');
 const { requireAdmin } = require('./hero');
-const { sendSellerWelcomeEmail } = require('../services/emailService');
 
 const router = express.Router();
 const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret';
 const TOKEN_EXPIRES_IN = '30d';
 const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/unimart';
+const PUSH_NOTIFICATION_CATEGORIES = ['orders', 'messages', 'enquiries', 'productApproval', 'productRejection', 'productSold', 'account', 'announcements'];
+
+function sellerNotificationPreferences(seller) {
+  const saved = seller?.notificationPreferences?.toObject?.() || seller?.notificationPreferences || {};
+  return Object.fromEntries(PUSH_NOTIFICATION_CATEGORIES.map((category) => [category, saved[category] !== false]));
+}
 
 function publicSeller(seller) {
   return {
@@ -130,34 +137,11 @@ async function requireSellerAuth(req, res, next) {
   return next();
 }
 
-async function sendNewSellerWelcomeEmail(seller) {
-  if (!seller || seller.welcomeEmailSent) return;
-  try {
-    seller.welcomeEmailAttempted = true;
-    seller.welcomeEmailAttemptedAt = new Date();
-    const result = await sendSellerWelcomeEmail(seller.toObject ? seller.toObject() : seller);
-    if (result.sent) {
-      seller.welcomeEmailSent = true;
-      seller.welcomeEmailSentAt = new Date();
-      seller.welcomeEmailMessageId = result.id || '';
-      seller.welcomeEmailError = '';
-    } else {
-      seller.welcomeEmailError = result.reason || 'Resend delivery failed';
-    }
-  } catch (error) {
-    seller.welcomeEmailError = error?.message || 'Resend delivery failed';
-  }
-  await seller.save();
-}
-
 router.post('/register', async (req, res) => {
   try {
     if (!(await ensureDbConnected())) return res.status(503).json({ success: false, error: 'Seller database is unavailable.' });
     const body = req.body || {};
     const googleIdentity = body.googleIdToken ? await verifyGoogleCredential(String(body.googleIdToken)) : null;
-    // When Google is used, its verified claim is the account identity. The
-    // browser may still submit an older/manual form email; never let that
-    // override (or block) the verified identity.
     const email = googleIdentity?.email || String(body.email || '').trim().toLowerCase();
     const fullName = String(body.fullName || body.name || googleIdentity?.fullName || '').trim();
     const businessName = String(body.businessName || '').trim();
@@ -165,6 +149,8 @@ router.post('/register', async (req, res) => {
     if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ success: false, error: 'Enter a valid email address.' });
     if (!fullName || !businessName) return res.status(400).json({ success: false, error: 'Your name and business name are required.' });
     if (!googleIdentity && password.length < 8) return res.status(400).json({ success: false, error: 'Password must be at least 8 characters.' });
+    if (googleIdentity && body.email && String(body.email).trim().toLowerCase() !== email) return res.status(400).json({ success: false, error: 'Use the verified Google email for this account.' });
+
     const existingSeller = await Seller.findOne({ email }).select('_id').lean();
     if (existingSeller) return res.status(409).json({ success: false, error: 'A seller account already exists for this email. Sign in to open your dashboard.' });
 
@@ -194,8 +180,7 @@ router.post('/register', async (req, res) => {
     seller.storeUrl = buildSellerStoreUrl(seller, process.env.FRONTEND_URL || 'http://localhost:3000').toString();
     seller.storeSlug = String(seller._id);
     await seller.save();
-
-    await sendNewSellerWelcomeEmail(seller);
+    await enqueueWelcomeEmail({ accountType: 'seller', user: seller.toObject(), model: Seller });
 
     if (referrer) {
       try {
@@ -272,6 +257,10 @@ router.post('/google', async (req, res) => {
     if (!seller) {
       const fullName = String(body.fullName || body.name || identity.fullName || '').trim();
       const businessName = String(body.businessName || '').trim();
+      const suppliedEmail = String(body.email || '').trim().toLowerCase();
+      if (suppliedEmail && suppliedEmail !== identity.email) {
+        return res.status(400).json({ success: false, error: 'Use the verified Google email for this account.' });
+      }
       if (!fullName || !businessName) {
         return res.status(400).json({ success: false, error: 'Your name and business name are required to create the seller account.' });
       }
@@ -293,7 +282,7 @@ router.post('/google', async (req, res) => {
       seller.storeUrl = buildSellerStoreUrl(seller, process.env.FRONTEND_URL || 'http://localhost:3000').toString();
       seller.storeSlug = String(seller._id);
       await seller.save();
-      await sendNewSellerWelcomeEmail(seller);
+      await enqueueWelcomeEmail({ accountType: 'seller', user: seller.toObject(), model: Seller });
       return res.status(201).json(sessionPayload(seller));
     }
 
@@ -359,6 +348,85 @@ router.get('/admin/sellers/:id', requireAdmin, async (req, res) => {
     if (error?.name === 'CastError') return res.status(404).json({ success: false, error: 'Seller not found.' });
     console.error('[seller-auth:admin-seller]', error?.stack || error);
     return res.status(500).json({ success: false, error: 'Unable to load seller details.' });
+  }
+});
+
+router.get('/notifications/preferences', requireSellerAuth, async (req, res) => {
+  return res.json({ success: true, preferences: sellerNotificationPreferences(req.seller) });
+});
+
+router.patch('/notifications/preferences', requireSellerAuth, async (req, res) => {
+  const incoming = req.body?.preferences;
+  if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
+    return res.status(400).json({ success: false, error: 'Notification preferences must be an object.' });
+  }
+  const updates = {};
+  for (const [key, value] of Object.entries(incoming)) {
+    if (!PUSH_NOTIFICATION_CATEGORIES.includes(key) || typeof value !== 'boolean') {
+      return res.status(400).json({ success: false, error: 'One or more notification preferences are invalid.' });
+    }
+    updates[`notificationPreferences.${key}`] = value;
+  }
+  if (!Object.keys(updates).length) return res.status(400).json({ success: false, error: 'No notification preference changes were provided.' });
+  try {
+    const seller = await Seller.findByIdAndUpdate(req.seller._id, { $set: updates }, { new: true }).select('notificationPreferences');
+    if (!seller) return res.status(404).json({ success: false, error: 'Seller account not found.' });
+    return res.json({ success: true, preferences: sellerNotificationPreferences(seller) });
+  } catch (error) {
+    console.error('[seller-auth:notification-preferences]', error?.message || error);
+    return res.status(500).json({ success: false, error: 'Unable to save notification preferences.' });
+  }
+});
+
+router.post('/notifications/subscriptions', requireSellerAuth, async (req, res) => {
+  const subscription = req.body || {};
+  const endpoint = String(subscription.endpoint || '');
+  const keys = subscription.keys || {};
+  let endpointUrl;
+  try { endpointUrl = new URL(endpoint); } catch { endpointUrl = null; }
+  if (!endpointUrl || endpointUrl.protocol !== 'https:' || endpoint.length > 2048 ||
+      !/^[A-Za-z0-9_-]{32,256}$/.test(String(keys.p256dh || '')) ||
+      !/^[A-Za-z0-9_-]{16,128}$/.test(String(keys.auth || ''))) {
+    return res.status(400).json({ success: false, error: 'The browser push subscription is invalid.' });
+  }
+  const expiresAt = subscription.expirationTime == null ? null : new Date(Number(subscription.expirationTime));
+  if (expiresAt && (!Number.isFinite(expiresAt.getTime()) || expiresAt.getTime() <= Date.now())) {
+    return res.status(400).json({ success: false, error: 'The browser push subscription has expired.' });
+  }
+  try {
+    await PushSubscription.findOneAndUpdate(
+      { role: 'seller', principalId: String(req.seller._id), endpoint },
+      { $set: {
+        role: 'seller',
+        principalId: String(req.seller._id),
+        endpoint,
+        expirationTime: expiresAt,
+        keys: { p256dh: String(keys.p256dh), auth: String(keys.auth) },
+        userAgent: String(req.get('user-agent') || '').slice(0, 512),
+        updatedAt: new Date(),
+      } },
+      { upsert: true, new: true, setDefaultsOnInsert: true, runValidators: true },
+    );
+    return res.status(201).json({ success: true });
+  } catch (error) {
+    console.error('[seller-auth:push-subscribe]', error?.message || error);
+    return res.status(500).json({ success: false, error: 'Unable to register this device for notifications.' });
+  }
+});
+
+router.delete('/notifications/subscriptions', requireSellerAuth, async (req, res) => {
+  const endpoint = String(req.body?.endpoint || '');
+  let endpointUrl;
+  try { endpointUrl = new URL(endpoint); } catch { endpointUrl = null; }
+  if (!endpointUrl || endpointUrl.protocol !== 'https:' || endpoint.length > 2048) {
+    return res.status(400).json({ success: false, error: 'A valid push endpoint is required.' });
+  }
+  try {
+    await PushSubscription.deleteOne({ role: 'seller', principalId: String(req.seller._id), endpoint });
+    return res.json({ success: true });
+  } catch (error) {
+    console.error('[seller-auth:push-unsubscribe]', error?.message || error);
+    return res.status(500).json({ success: false, error: 'Unable to remove this device subscription.' });
   }
 });
 

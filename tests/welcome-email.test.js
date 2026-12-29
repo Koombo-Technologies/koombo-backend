@@ -6,7 +6,7 @@ const {
   buildGeneralWelcomeTemplateVariables,
 } = require('../services/emailService');
 
-test('buildSellerWelcomeTemplateVariables returns a complete seller welcome payload', () => {
+test('buildSellerWelcomeTemplateVariables returns the published template variables', () => {
   const seller = {
     _id: '64e1d2c3f5a9b0d2aa123456',
     fullName: 'Jane Doe',
@@ -19,15 +19,9 @@ test('buildSellerWelcomeTemplateVariables returns a complete seller welcome payl
 
   const payload = buildSellerWelcomeTemplateVariables(seller);
 
-  assert.equal(payload.FIRST_NAME, 'Jane');
-  assert.equal(payload.FULL_NAME, 'Jane Doe');
-  assert.equal(payload.BUSINESS_NAME, 'Doe Boutique');
-  assert.equal(payload.EMAIL, 'jane@example.com');
-  assert.equal(payload.PHONE, '+233123456789');
-  assert.equal(payload.LOCATION, 'Accra');
-  assert.equal(payload.CATEGORY, 'Fashion, Beauty');
-  assert.equal(payload.SELLER_ID, '64e1d2c3f5a9b0d2aa123456');
-  assert.ok(payload.DASHBOARD_URL);
+  assert.deepEqual(Object.keys(payload).sort(), ['DASHBOARD_URL', 'firstName']);
+  assert.equal(payload.firstName, 'Jane');
+  assert.equal(payload.DASHBOARD_URL, process.env.KOOMBO_SELLER_DASHBOARD_URL || process.env.SELLER_DASHBOARD_URL || process.env.SELLER_APP_URL || '');
 });
 
 test('buildGeneralWelcomeTemplateVariables returns a complete general welcome payload', () => {

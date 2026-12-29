@@ -39,7 +39,7 @@ Core settings:
 - `MONGODB_URI`
 - `TELEGRAM_BOT_TOKEN`
 - `TELEGRAM_LINK_OTP_SECRET` (random secret; legacy `BACKEND_SECRET` is accepted by the linking service)
-- `RESEND_API_KEY` and `RESEND_FROM_EMAIL` for seller email verification codes
+- `RESEND_API_KEY` and `RESEND_FROM` for seller email verification codes (`RESEND_FROM_EMAIL` remains a legacy fallback)
 - `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET`
 - `AI_PROVIDER=openrouter` (optional; deterministic handling remains available without a key)
 - `AI_ENABLED=true` and `AI_AGENT_ENABLED=true` to permit AI requests

@@ -11,6 +11,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const express = require('express');
+const jwt = require('jsonwebtoken');
 
 const Seller = require('../models/Seller');
 const TelegramConnectState = require('../models/TelegramConnectState');
@@ -55,6 +56,12 @@ const fakeSeller = {
   telegramConnected: false,
   save: async () => undefined,
 };
+const sellerToken = jwt.sign(
+  { id: fakeSeller._id, email: fakeSeller.email, role: 'seller' },
+  process.env.JWT_SECRET || 'dev-secret',
+  { expiresIn: '10m' },
+);
+const sellerHeaders = { Authorization: `Bearer ${sellerToken}` };
 
 test('telegram config exposes the bot handle used for deep links', withStubbedDb(async () => {
   await withServer(async (request) => {
@@ -66,29 +73,29 @@ test('telegram config exposes the bot handle used for deep links', withStubbedDb
   });
 }));
 
-test('connect requires a session or a seller id', withStubbedDb(async () => {
+test('connect requires a seller session even when the caller knows the seller id', withStubbedDb(async () => {
   await withServer(async (request) => {
     const { status, body } = await request('/api/sellers/telegram/connect', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: '{}',
+      body: JSON.stringify({ sellerId: fakeSeller._id, email: fakeSeller.email }),
     });
-    assert.equal(status, 400);
-    assert.match(body.error, /sign in|seller account id/i);
+    assert.equal(status, 401);
+    assert.match(body.error, /sign in/i);
   });
 }));
 
-test('connect issues a single-use deep link for a known seller id + email', withStubbedDb(async () => {
+test('connect issues a single-use deep link for the authenticated seller', withStubbedDb(async () => {
   const originalFindById = Seller.findById;
   const originalStateUpdate = TelegramConnectState.findOneAndUpdate;
   let saved = null;
-  Seller.findById = async () => ({ ...fakeSeller, save: async () => { saved = 'saved'; } });
+  Seller.findById = () => ({ select: async () => ({ ...fakeSeller, save: async () => { saved = 'saved'; } }) });
   TelegramConnectState.findOneAndUpdate = () => ({ lean: async () => ({ nonce: 'abcdefgh12345678' }) });
   try {
     await withServer(async (request) => {
       const { status, body } = await request('/api/sellers/telegram/connect', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...sellerHeaders },
         body: JSON.stringify({ sellerId: fakeSeller._id, email: 'seller@example.com', nonce: 'abcdefgh12345678' }),
       });
       assert.equal(status, 200);
@@ -106,12 +113,12 @@ test('connect issues a single-use deep link for a known seller id + email', with
 
 test('connect refuses a seller id when the email does not match', withStubbedDb(async () => {
   const originalFindById = Seller.findById;
-  Seller.findById = async () => ({ ...fakeSeller, save: async () => undefined });
+  Seller.findById = () => ({ select: async () => ({ ...fakeSeller, save: async () => undefined }) });
   try {
     await withServer(async (request) => {
       const { status, body } = await request('/api/sellers/telegram/connect', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...sellerHeaders },
         body: JSON.stringify({ sellerId: fakeSeller._id, email: 'someone-else@example.com' }),
       });
       assert.equal(status, 403);

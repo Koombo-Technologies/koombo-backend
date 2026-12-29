@@ -26,6 +26,8 @@ const { isPortConflictError } = require('./lib/portErrors');
 
 dotenv.config();
 
+const pushNotificationService = require('./services/pushNotificationService');
+
 const app = express();
 app.set('query parser', 'extended');
 const PORT = process.env.PORT || 5000;
@@ -350,9 +352,7 @@ const {
   shutdownPoller,
 } = require('./services/telegramPoller');
 
-const {
-  sendSellerWelcomeEmail,
-} = require('./services/emailService');
+const { enqueueWelcomeEmail } = require('./services/emailRouter');
 
 const {
   generateTelegramConnectionToken,
@@ -408,6 +408,11 @@ try {
   console.warn('Seller auth routes not mounted:', e && e.message);
 }
 try {
+  app.use('/api/admin/notifications', require('./routes/seller-notifications'));
+} catch (e) {
+  console.warn('Seller notification administration routes not mounted:', e && e.message);
+}
+try {
   app.use('/api/sellers', require('./routes/telegram-connect'));
 } catch (e) {
   console.warn('Seller Telegram connection routes not mounted:', e && e.message);
@@ -450,6 +455,22 @@ const sanitizeInput = (input) => {
     .trim()
     .slice(0, 5000);
 };
+
+function sendSellerPush({ sellerId, category, title, body, tag, tab = 'Profile' }) {
+  if (!sellerId) return;
+  void pushNotificationService.sendTo({
+    role: 'seller',
+    principalId: String(sellerId),
+    category,
+    payload: {
+      title,
+      body,
+      tag,
+      url: `/seller/dashboard/${encodeURIComponent(String(sellerId))}?tab=${encodeURIComponent(tab)}`,
+      timestamp: Date.now(),
+    },
+  }).catch((error) => console.warn('[push] seller event notification failed:', error?.message || error));
+}
 
 async function uploadFileToCloudinary(file) {
   if (!file || !file.buffer) {
@@ -2045,32 +2066,10 @@ app.post(
         }
       }
 
-      let emailSent = false;
-      let emailError = null;
-
-      if (seller.welcomeEmailSent) {
-        emailSent = true;
-      } else {
-        const result = await sendSellerWelcomeEmail(
-          seller.toObject ? seller.toObject() : seller
-        );
-
-        emailSent = Boolean(result.sent);
-        emailError = result.reason || null;
-
-        seller.welcomeEmailAttempted = true;
-        seller.welcomeEmailAttemptedAt = new Date();
-
-        if (emailSent) {
-          seller.welcomeEmailSent = true;
-          seller.welcomeEmailSentAt = new Date();
-          seller.welcomeEmailMessageId = result.id || '';
-          seller.welcomeEmailError = '';
-        } else {
-          seller.welcomeEmailError = emailError || 'Resend delivery failed';
-        }
-
-        await seller.save();
+      await enqueueWelcomeEmail({ accountType: 'seller', user: seller.toObject(), model: Seller });
+      if (signupConnector) {
+        const ConnectorProfile = require('./models/ConnectorProfile');
+        await enqueueWelcomeEmail({ accountType: 'connector', user: signupConnector.toObject(), model: ConnectorProfile });
       }
 
       const accountId = seller._id;
@@ -2105,7 +2104,8 @@ app.post(
         ...((linkedConnector || signupConnector) ? { connectorId: String((linkedConnector || signupConnector)._id), referralCode: (linkedConnector || signupConnector).referralCode } : {}),
         storeUrl: seller.storeUrl || buildSellerStoreUrl(seller, FRONTEND_URL).toString(),
         sellerType,
-        emailSent,
+        emailSent: false,
+        emailStatus: 'queued',
       };
 
       // If referral code was provided, record a Referral and try to link connector
@@ -2135,19 +2135,6 @@ app.post(
         }
       } catch (e) {
         console.warn('Referral attach error', e && e.message);
-      }
-
-      if (
-        emailError &&
-        !emailSent
-      ) {
-        console.warn(
-          'Seller registration succeeded but welcome email was not sent:',
-          emailError
-        );
-
-        responsePayload.emailError =
-          emailError;
       }
 
       return res
@@ -2576,9 +2563,12 @@ app.post(
         ) {
           const listings =
             await Listing.find({
-              sellerId: sellerCQ._id,
+              sellerId:
+                sellerCQ._id,
             })
-              .sort({ createdAt: -1 })
+              .sort({
+                createdAt: -1,
+              })
               .limit(10)
               .lean();
 
@@ -2762,12 +2752,7 @@ app.post(
               sellerCQ.location,
 
             businessName:
-                          
-              
-              
-              
-              sellerCQ.businessName ||
-              '',
+              sellerCQ.businessName,
 
             title:
               draft.name,
@@ -2778,9 +2763,9 @@ app.post(
 
             category:
               draft.category
-
                 ? normalizeCategory(
-                    draft.category                  )
+                    draft.category
+                  )
                 : 'Other',
 
             price:
@@ -3009,7 +2994,7 @@ app.post(
         const { linkTelegramSeller, resolveLinkedTelegramSeller } = require('./services/telegramLinkService');
         let seller = null;
         if (rawArgument) {
-          const linked = await linkTelegramSeller(rawArgument, message.from, chatId);
+          const linked = await linkTelegramSeller(rawArgument, message.from || {}, chatId);
           if (linked.reason === 'conflict') {
             await telegramService.sendMessage(chatId, '⚠️ This Telegram account is already connected to a different Koombo seller.\n\nEach Telegram account can only manage one Koombo store. Sign in to that seller, disconnect Telegram there, then connect again.');
             return res.json({ success: true });
@@ -3161,11 +3146,11 @@ app.post(
         });
       }
 
-      // ── /cancel ────────────────────────────────────────────────────────────
+      // ── /cancel ──────────────────────────────────────────────────────────
 
       if (commandText === '/confirm') {
         const sellerConfirm = await Seller.findOne({
-          telegramUserId: String(message.from?.id),
+          telegramUserId: String(message.from?.id || ''),
           telegramConnected: true,
         });
         if (!sellerConfirm) {
@@ -3189,7 +3174,7 @@ app.post(
 
       if (commandText === '/cancel') {
         const sellerForCancel = await Seller.findOne({
-          telegramUserId: String(message.from?.id),
+          telegramUserId: String(message.from?.id || ''),
           telegramConnected: true,
         });
         if (sellerForCancel) {
@@ -3364,6 +3349,7 @@ app.post(
             );
 
             return res.json({
+              success: true,
             });
           }
         } catch (e) {
@@ -4058,11 +4044,12 @@ app.get(
       if (sellerId) {
         const sellerAuth = require('./routes/seller-auth');
         const authSeller = await sellerAuth.authenticate(req);
-        if (authSeller) {
-          req.seller = authSeller;
-          if (String(req.seller._id) !== String(body.sellerId)) {
-            return res.status(403).json({ success: false, error: 'You cannot access these seller listings.' });
-          }
+        if (!authSeller) {
+          return res.status(401).json({ success: false, error: 'Seller sign-in required.' });
+        }
+        req.seller = authSeller;
+        if (String(req.seller._id) !== String(sellerId)) {
+          return res.status(403).json({ success: false, error: 'You cannot access these seller listings.' });
         }
       }
 
@@ -4794,6 +4781,7 @@ app.patch(
   requireAdminAuth,
   async (req, res) => {
     try {
+      const previous = await Listing.findById(req.params.id).select('status').lean();
       const listing =
         await Listing.findByIdAndUpdate(
           req.params.id,
@@ -4821,6 +4809,17 @@ app.patch(
         `✅ Listing approved: ${listing.title}`
       );
 
+      if (previous && previous.status !== 'active' && previous.status !== 'approved') {
+        sendSellerPush({
+          sellerId: listing.sellerId,
+          category: 'productApproval',
+          title: 'Product approved',
+          body: 'One of your products has been approved and is live.',
+          tag: `koombo-product-approved-${listing._id}`,
+          tab: 'Listings',
+        });
+      }
+
       return res.json({
         success: true,
         data: listing,
@@ -4841,6 +4840,7 @@ app.patch(
   requireAdminAuth,
   async (req, res) => {
     try {
+      const previous = await Listing.findById(req.params.id).select('status').lean();
       const {
         reason,
       } =
@@ -4875,6 +4875,17 @@ app.patch(
       console.log(
         `🚫 Listing rejected: ${listing.title}`
       );
+
+      if (previous?.status !== 'rejected') {
+        sendSellerPush({
+          sellerId: listing.sellerId,
+          category: 'productRejection',
+          title: 'Product needs changes',
+          body: 'A product review is complete. Open your dashboard to see its status.',
+          tag: `koombo-product-rejected-${listing._id}`,
+          tab: 'Listings',
+        });
+      }
 
       return res.json({
         success: true,
@@ -4956,10 +4967,18 @@ app.patch(
       }
 
       let listing;
+      let wasSold = false;
+      let previousStatus = '';
       if (status === 'sold') {
         listing = await Listing.findById(req.params.id);
-        if (listing && listing.status !== 'sold') await listing.markAsSold();
+        if (listing) {
+          wasSold = listing.status !== 'sold';
+          previousStatus = listing.status;
+          if (wasSold) await listing.markAsSold();
+        }
       } else {
+        const previous = await Listing.findById(req.params.id).select('status').lean();
+        previousStatus = previous?.status || '';
         const statusUpdate = {
           status,
           isActive: status === 'active',
@@ -4972,6 +4991,26 @@ app.patch(
         return res.status(404).json({
           error:
             'Listing not found',
+        });
+      }
+
+      if (status === 'sold' && wasSold) {
+        sendSellerPush({
+          sellerId: listing.sellerId,
+          category: 'productSold',
+          title: 'Product marked sold',
+          body: 'One of your products was marked as sold.',
+          tag: `koombo-product-sold-${listing._id}`,
+          tab: 'Orders',
+        });
+      } else if (status === 'active' && !['active', 'approved'].includes(previousStatus)) {
+        sendSellerPush({
+          sellerId: listing.sellerId,
+          category: 'productApproval',
+          title: 'Product approved',
+          body: 'One of your products has been approved and is live.',
+          tag: `koombo-product-approved-${listing._id}`,
+          tab: 'Listings',
         });
       }
 
@@ -5363,33 +5402,6 @@ app.patch(
     });
   }
 );
-
-// ── Shuri AI route ─────────────────────────────────────────────────────────────
-app.post('/api/shuri', async (req, res) => {
-  try {
-    const { generateShuriReply, buildCatalogFallback } = require('./services/shuriService');
-    const result = await generateShuriReply({
-      userMessage: req.body?.userMessage,
-      history: req.body?.history,
-      customerId: req.body?.customerId || null,
-      authorized: Boolean(req.body?.authorized),
-      sessionId: String(req.body?.sessionId || 'anonymous').slice(0, 120),
-    });
-    return res.json({ success: true, ...result });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : 'Shuri could not answer right now.';
-    console.error('[Shuri] response generation failed:', message);
-    try {
-      const fallback = await buildCatalogFallback(req.body?.userMessage || '');
-      return res.json({ success: true, ...fallback, degraded: true });
-    } catch {
-      return res.status(503).json({
-        success: false,
-        error: 'Shuri is temporarily unavailable. Please try again shortly, or browse live products and sellers on Koombo.',
-      });
-    }
-  }
-});
 
 // ── Error handlers ────────────────────────────────────────────────────────────
 
@@ -5962,6 +5974,11 @@ process.on(
 process.on(
   'uncaughtException',
   (err) => {
+    if (isPortConflictError(err)) {
+      handlePortConflict(err);
+      return;
+    }
+
     console.error(
       '❌ Uncaught exception:',
       err &&
@@ -5987,9 +6004,25 @@ if (require.main === module) {
 
 module.exports = app;
 
+// ── Shuri AI route ─────────────────────────────────────────────────────────────
 
-
-
-
-
-
+try {
+  app.post('/api/shuri', async (req, res) => {
+    try {
+      const { generateShuriReply } = require('./services/shuriService');
+      const result = await generateShuriReply({
+        userMessage: req.body?.userMessage,
+        history: req.body?.history,
+        customerId: req.body?.customerId || null,
+        authorized: Boolean(req.body?.authorized),
+      });
+      return res.json({ success: true, ...result });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Shuri could not answer right now.';
+      const status = /not configured/i.test(message) ? 503 : 500;
+      return res.status(status).json({ success: false, error: message });
+    }
+  });
+} catch (error) {
+  console.warn('Shuri route not mounted:', error && error.message);
+}

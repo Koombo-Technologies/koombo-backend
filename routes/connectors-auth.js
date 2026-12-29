@@ -7,9 +7,7 @@ const mongoose = require('mongoose');
 const ConnectorProfile = require('../models/ConnectorProfile');
 const Seller = require('../models/Seller');
 const { buildSellerStoreUrl } = require('../services/sellerStoreService');
-const { requireAdmin } = require('./hero');
-const { verifyGoogleCredential } = require('../services/googleAuthService');
-const { sendGeneralWelcomeEmail, sendSellerWelcomeEmail } = require('../services/emailService');
+const { enqueueWelcomeEmail } = require('../services/emailRouter');
 
 const JWT_SECRET = process.env.CONNECTOR_JWT_SECRET || process.env.JWT_SECRET || 'dev-connector-secret';
 const TOKEN_EXPIRES_IN = '30d';
@@ -17,17 +15,6 @@ const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/unimar
 
 function generateToken(connector) {
   return jwt.sign({ id: connector._id, email: connector.email }, JWT_SECRET, { expiresIn: TOKEN_EXPIRES_IN });
-}
-
-function setConnectorAuthCookie(res, token) {
-  const production = process.env.NODE_ENV === 'production';
-  res.cookie('connector_auth', token, {
-    httpOnly: true,
-    secure: production,
-    sameSite: production ? 'none' : 'lax',
-    maxAge: 30 * 24 * 60 * 60 * 1000,
-    path: '/',
-  });
 }
 
 function buildPublicUser(connector, seller = null) {
@@ -51,9 +38,6 @@ function buildPublicUser(connector, seller = null) {
     role: seller ? 'seller' : 'connector',
     status: seller?.status || connector.status || 'active',
     referralCode: connector.referralCode || '',
-    minimumWithdrawalAmount: connector.minimumWithdrawalAmount || 100,
-    mobileMoneyNumber: connector.mobileMoneyNumber || '',
-    mobileMoneyNetwork: connector.mobileMoneyNetwork || '',
     profile,
   };
 }
@@ -69,59 +53,79 @@ async function ensureDbConnected() {
   }
 }
 
-// Google Identity Services handler. The ID token is verified server-side.
+// Google OAuth minimal handler (uses id_token from client-side Google Sign-In)
 router.post('/google', async (req, res) => {
   try {
-    const { idToken, id_token, googleIdToken, credential } = req.body || {};
-    const tokenStr = idToken || id_token || googleIdToken || credential;
-    if (!tokenStr) return res.status(400).json({ success: false, error: 'Google credential is required.' });
+    const { idToken, id_token, credential } = req.body || {};
+    const tokenStr = idToken || id_token || credential;
+    if (!tokenStr) return res.status(400).json({ success: false, error: 'idToken required' });
 
+    // ensure DB connection
     const ok = await ensureDbConnected();
-    if (!ok) return res.status(503).json({ success: false, error: 'Database unavailable.' });
+    if (!ok) return res.status(500).json({ success: false, error: 'Database unavailable' });
 
-    const identity = await verifyGoogleCredential(tokenStr);
-    const email = identity.email;
-    const fullName = identity.fullName || 'Koombo User';
+    const configuredClientIds = Array.from(new Set(
+      [process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID, process.env.GOOGLE_CLIENT_ID]
+        .map((value) => String(value || '').trim())
+        .filter(Boolean)
+        .filter((value) => !/your_|your-google|your_google_client_id_here|google_client_id_here|example|placeholder/i.test(value)),
+    ));
+    if (!configuredClientIds.length) {
+      return res.status(500).json({ success: false, error: 'Google OAuth is not configured. Set a real Google OAuth web client ID in the environment before enabling Google sign-in.' });
+    }
 
-    let connector = await ConnectorProfile.findOne({
-      $or: [{ googleId: identity.id }, { email }],
-    }).select('+googleId').exec();
-    const isNewConnector = !connector;
+    // Verify token with Google's tokeninfo endpoint (simple, no extra deps)
+    const resp = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(tokenStr)}`);
+    if (!resp.ok) return res.status(400).json({ success: false, error: 'Invalid Google token' });
+    const info = await resp.json();
+
+    const email = String(info.email || '').trim().toLowerCase();
+    const fullName = String(info.name || info.full_name || '').trim();
+    const aud = typeof info.aud === 'string' ? info.aud : String(info.aud || '');
+    const expectedAudiences = new Set(configuredClientIds);
+    const verifiedEmail = info.email_verified === true || info.email_verified === 'true';
+    const validIssuer = !info.iss || ['accounts.google.com', 'https://accounts.google.com'].includes(String(info.iss));
+    const expiresAt = Number(info.exp || 0);
+    const validExpiry = expiresAt > 0 && expiresAt > Math.floor(Date.now() / 1000);
+    if (!verifiedEmail || !email || !fullName || !info.sub) {
+      return res.status(400).json({ success: false, error: 'Google account must provide a verified email and name' });
+    }
+    if (!aud || !expectedAudiences.has(aud)) {
+      return res.status(400).json({ success: false, error: 'Google token audience mismatch. Ensure the OAuth client ID matches the app origin configuration.' });
+    }
+    if (!validIssuer || !validExpiry) {
+      return res.status(401).json({ success: false, error: 'Google sign-in could not verify this account. Please try again.' });
+    }
+
+    let connector = await ConnectorProfile.findOne({ email }).exec();
     if (!connector) {
-      for (let attempts = 0; attempts < 5; attempts += 1) {
+      // create with retry for referralCode uniqueness
+      let attempts = 0;
+      while (attempts < 5) {
         const referralCode = `KB-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
         try {
-          connector = await ConnectorProfile.create({ fullName, email, googleId: identity.id, authProvider: 'google', referralCode });
+          connector = await ConnectorProfile.create({ fullName, email, authProvider: 'google', referralCode });
+          await enqueueWelcomeEmail({ accountType: 'connector', user: connector.toObject(), model: ConnectorProfile });
           break;
         } catch (err) {
-          if (err?.code !== 11000) throw err;
-          if (attempts === 4) throw err;
+          // duplicate key? retry
+          attempts += 1;
+          if (attempts >= 5) throw err;
         }
       }
     } else {
-      if (connector.googleId && connector.googleId !== identity.id) {
-        const mismatch = new Error('This Google account is not linked to this connector account.');
-        mismatch.status = 409;
-        throw mismatch;
-      }
-      if (identity.fullName && !connector.fullName) connector.fullName = identity.fullName;
-      connector.googleId = identity.id;
-      connector.authProvider = connector.passwordHash ? connector.authProvider : 'google';
+      // ensure authProvider set to google
+      connector.authProvider = 'google';
       await connector.save();
     }
 
     const token = generateToken(connector);
-    setConnectorAuthCookie(res, token);
-
-    const seller = await Seller.findOne({ $or: [{ connectorProfileId: connector._id }, { email }] }).lean();
+    const seller = await Seller.findOne({ connectorProfileId: connector._id }).lean();
     const user = buildPublicUser(connector, seller);
-    if (isNewConnector) await sendAuthWelcomeEmail(connector, seller);
-    return res.json({ success: true, token, user, profile: user, connector: user });
+    return res.json({ success: true, token, user, profile: user, connector: { _id: connector._id, fullName: connector.fullName, email: connector.email, referralCode: connector.referralCode } });
   } catch (err) {
-    if (err?.status) return res.status(err.status).json({ success: false, error: err.message });
-    if (err?.code === 11000) return res.status(409).json({ success: false, error: 'An account already exists for this email.' });
     console.error('[connectors:google] error', err && err.stack ? err.stack : err);
-    return res.status(500).json({ success: false, error: 'Google sign-in failed.' });
+    return res.status(500).json({ success: false, error: 'Google sign-in failed' });
   }
 });
 
@@ -203,20 +207,10 @@ router.post(['/signup', '/register'], async (req, res) => {
           } else {
             await Referral.create({ referralCode: normalizedReferrerCode, connectorId: referrer._id, businessId: seller._id, convertedAt: new Date() });
           }
-          try {
-            const { sendToConnector } = require('../services/connectorPushService');
-            await sendToConnector(referrer._id, {
-              title: 'New referral registration',
-              body: `${String(fullName).trim()} joined Koombo through your referral link.`,
-              url: '/dashboard?tab=Sellers',
-              tag: `referral-${seller._id}`,
-            });
-          } catch (pushError) {
-            console.warn('[connector-push:referral]', pushError?.message || pushError);
-          }
         }
         connector.sellerId = seller._id;
         await connector.save();
+        await enqueueWelcomeEmail({ accountType: 'seller', user: seller.toObject(), model: Seller });
       } catch (err) {
         if (seller) await Seller.deleteOne({ _id: seller._id });
         await ConnectorProfile.deleteOne({ _id: connector._id });
@@ -224,15 +218,15 @@ router.post(['/signup', '/register'], async (req, res) => {
       }
     }
 
+    await enqueueWelcomeEmail({ accountType: 'connector', user: connector.toObject(), model: ConnectorProfile });
+
     const token = generateToken(connector);
-    setConnectorAuthCookie(res, token);
-    await sendAuthWelcomeEmail(connector, seller);
+    const user = buildPublicUser(connector, seller);
 
     const sellerToken = seller
       ? jwt.sign({ id: seller._id, email: seller.email, role: 'seller' }, process.env.JWT_SECRET || 'dev-secret', { expiresIn: TOKEN_EXPIRES_IN })
       : undefined;
-    const user = buildPublicUser(connector, seller);
-    return res.status(201).json({ success: true, user, profile: user, connector: { _id: connector._id, fullName: connector.fullName, referralCode: connector.referralCode, email: connector.email, status: connector.status, minimumWithdrawalAmount: connector.minimumWithdrawalAmount }, ...(seller ? { sellerId: seller._id.toString(), storeUrl: seller.storeUrl, sellerToken } : {}), token });
+    return res.status(201).json({ success: true, user, profile: user, connector: { _id: connector._id, fullName: connector.fullName, referralCode: connector.referralCode, email: connector.email }, ...(seller ? { sellerId: seller._id.toString(), storeUrl: seller.storeUrl, sellerToken } : {}), token });
   } catch (err) {
     console.error('[connectors:signup] error', err && err.stack ? err.stack : err);
     res.status(500).json({ success: false, error: 'Unable to create account' });
@@ -255,13 +249,11 @@ router.post('/login', async (req, res) => {
     if (!ok) return res.status(401).json({ success: false, error: 'Invalid credentials' });
 
     const token = generateToken(connector);
-    setConnectorAuthCookie(res, token);
-
     const seller = await Seller.findOne({
       $or: [{ connectorProfileId: connector._id }, { email: connector.email }],
     }).lean();
     const user = buildPublicUser(connector, seller);
-    return res.json({ success: true, token, user, profile: user, connector: user });
+    return res.json({ success: true, token, user, profile: user, connector: { _id: connector._id, fullName: connector.fullName, email: connector.email, referralCode: connector.referralCode } });
   } catch (err) {
     console.error('[connectors:login] error', err && err.stack ? err.stack : err);
     res.status(500).json({ success: false, error: 'Unable to login' });
@@ -271,8 +263,7 @@ router.post('/login', async (req, res) => {
 // Me
 router.get('/me', async (req, res) => {
   try {
-    const bearer = String(req.header('authorization') || '').replace(/^Bearer\s+/i, '');
-    const auth = bearer || String(req.cookies?.connector_auth || '');
+    const auth = String(req.header('authorization') || '').replace(/^Bearer\s+/i, '');
     if (!auth) return res.status(401).json({ success: false, error: 'Missing token' });
 
     const dbOk3 = await ensureDbConnected();
@@ -285,107 +276,11 @@ router.get('/me', async (req, res) => {
       $or: [{ connectorProfileId: connector._id }, { email: connector.email }],
     }).lean();
     const user = buildPublicUser(connector, seller);
-    return res.json({ success: true, user, profile: user, connector: user });
+    return res.json({ success: true, user, profile: user, connector: { _id: connector._id, fullName: connector.fullName, email: connector.email, referralCode: connector.referralCode, status: connector.status } });
   } catch (err) {
     console.error('[connectors:me] error', err && err.stack ? err.stack : err);
     res.status(500).json({ success: false, error: 'Unable to fetch profile' });
   }
 });
-
-// Admin - General user listing
-router.get('/admin/users', requireAdmin, async (req, res) => {
-  try {
-    const dbOk = await ensureDbConnected();
-    if (!dbOk) return res.status(500).json({ success: false, error: 'Database unavailable' });
-
-    const page = Math.max(1, Number(req.query.page) || 1);
-    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 50));
-    const search = String(req.query.search || '').trim();
-
-    const filter = {};
-    if (search) {
-      const escaped = search.replace(/[.*+?^${}()|[\\]\\]/g, '\\$&');
-      const pattern = new RegExp(escaped, 'i');
-      filter.$or = [{ fullName: pattern }, { username: pattern }, { email: pattern }];
-    }
-
-    const [profiles, total, overallTotal] = await Promise.all([
-      ConnectorProfile.find(filter)
-        .select('-passwordHash')
-        .sort({ createdAt: -1 })
-        .skip((page - 1) * limit)
-        .limit(limit)
-        .lean(),
-      ConnectorProfile.countDocuments(filter),
-      ConnectorProfile.countDocuments({}),
-    ]);
-
-    const sellerProfiles = await Seller.find({
-      $or: [
-        { connectorProfileId: { $in: profiles.map((profile) => profile._id).filter(Boolean) } },
-        { email: { $in: profiles.map((profile) => profile.email).filter(Boolean) } },
-      ],
-    }).select('_id fullName businessName email connectorProfileId sellerType status').lean();
-
-    const sellerByEmail = new Map(sellerProfiles.map((seller) => [String(seller.email || '').toLowerCase(), seller]));
-    const sellerByProfileId = new Map(sellerProfiles.map((seller) => [String(seller.connectorProfileId || ''), seller]).filter(([key]) => key));
-
-    const items = profiles.map((profile) => {
-      const seller = sellerByProfileId.get(String(profile._id)) || sellerByEmail.get(String(profile.email || '').toLowerCase()) || null;
-      return {
-        id: String(profile._id),
-        _id: profile._id,
-        name: profile.fullName || profile.username || profile.email,
-        fullName: profile.fullName || '',
-        username: profile.username || '',
-        email: profile.email,
-        role: seller ? 'seller' : 'buyer',
-        status: profile.status || 'active',
-        authProvider: profile.authProvider || 'local',
-        referralCode: profile.referralCode || '',
-        sellerId: seller ? String(seller._id) : '',
-        sellerStatus: seller?.status || '',
-        businessName: seller?.businessName || '',
-        createdAt: profile.createdAt,
-        updatedAt: profile.updatedAt,
-      };
-    });
-
-    return res.json({
-      success: true,
-      data: items,
-      items,
-      count: overallTotal,
-      total,
-      page,
-      limit,
-      pages: Math.ceil(total / limit),
-      counts: { total: overallTotal, buyers: items.filter((item) => item.role === 'buyer').length, sellers: items.filter((item) => item.role === 'seller').length },
-    });
-  } catch (error) {
-    console.error('[connectors-auth:admin-users]', error?.stack || error);
-    return res.status(500).json({ success: false, error: 'Unable to load general user records.' });
-  }
-});
-
-// Logout
-router.post('/logout', (req, res) => {
-  const production = process.env.NODE_ENV === 'production';
-  res.clearCookie('connector_auth', { httpOnly: true, secure: production, sameSite: production ? 'none' : 'lax', path: '/' });
-  return res.json({ success: true });
-});
-
-async function sendAuthWelcomeEmail(connector, seller = null) {
-  try {
-    const result = seller
-      ? await sendSellerWelcomeEmail(seller)
-      : await sendGeneralWelcomeEmail(connector);
-    if (!result.sent && !result.skipped) {
-      console.warn('[connector-auth:welcome-email]', result.reason || 'Resend delivery failed');
-    }
-  } catch (error) {
-    console.warn('[connector-auth:welcome-email]', error?.message || error);
-  }
-}
 
 module.exports = router;

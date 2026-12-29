@@ -22,7 +22,7 @@ const telegramConnectStateSchema = new mongoose.Schema({
   telegramUserId: { type: String, default: null },
   telegramUsername: { type: String, default: null },
   telegramChatId: { type: String, default: null },
-  expiresAt: { type: Date, required: true, index: true },
+  expiresAt: { type: Date, required: true },
   createdAt: { type: Date, default: Date.now },
   updatedAt: { type: Date, default: Date.now },
 }, { collection: 'telegram_connect_states', timestamps: true });

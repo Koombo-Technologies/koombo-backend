@@ -1,6 +1,17 @@
 const mongoose = require('mongoose');
 const { normalizeSellerType } = require('../services/sellerStoreService');
 
+const notificationPreferencesSchema = new mongoose.Schema({
+  orders: { type: Boolean, default: true },
+  messages: { type: Boolean, default: true },
+  enquiries: { type: Boolean, default: true },
+  productApproval: { type: Boolean, default: true },
+  productRejection: { type: Boolean, default: true },
+  productSold: { type: Boolean, default: true },
+  account: { type: Boolean, default: true },
+  announcements: { type: Boolean, default: true },
+}, { _id: false });
+
 const sellerSchema = new mongoose.Schema({
   fullName: {
     type: String,
@@ -26,6 +37,9 @@ const sellerSchema = new mongoose.Schema({
   googleId: { type: String, select: false },
   connectorProfileId: { type: mongoose.Schema.Types.ObjectId, ref: 'ConnectorProfile', index: true, sparse: true },
   location: String,
+  bio: { type: String, trim: true, maxlength: 240, default: '' },
+  avatarUrl: { type: String, trim: true, maxlength: 2048, default: '' },
+  coverUrl: { type: String, trim: true, maxlength: 2048, default: '' },
   sellerType: {
     type: String,
     default: 'student',
@@ -44,6 +58,7 @@ const sellerSchema = new mongoose.Schema({
     default: false,
   },
   aiEnabled: { type: Boolean, default: true },
+  notificationPreferences: { type: notificationPreferencesSchema, default: () => ({}) },
   telegramUserId: {
     type: String,
     index: true,

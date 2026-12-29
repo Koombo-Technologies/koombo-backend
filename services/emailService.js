@@ -1,140 +1,208 @@
+'use strict';
+
 const { Resend } = require('resend');
+const {
+  buildTemplateVariables,
+  getTemplateId,
+  getDashboardUrl,
+  normalizeAccountType,
+} = require('./emailTemplates');
+
+let resendClient;
+
+function getResendClient() {
+  const apiKey = String(process.env.RESEND_API_KEY || '').trim();
+  if (!apiKey) throw new Error('Missing RESEND_API_KEY');
+  if (!resendClient) resendClient = new Resend(apiKey);
+  return resendClient;
+}
+
+function isValidEmail(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email || '').trim());
+}
+
+function getFromAddress() {
+  const preferred = String(process.env.RESEND_FROM || '').trim();
+  if (preferred) return preferred;
+  const configured = String(process.env.RESEND_FROM_EMAIL || '').trim();
+  if (!configured || /<[^>]+>/.test(configured)) return configured;
+  const name = String(process.env.RESEND_FROM_NAME || 'Koombo').trim() || 'Koombo';
+  return `${name} <${configured}>`;
+}
+
+function logEmailOutcome(event, accountType, status, errorType) {
+  const details = { event, accountType, status };
+  if (errorType) details.errorType = errorType;
+  console.info('[email]', details);
+}
+
+async function sendTemplateEmail({
+  event,
+  accountType = 'general',
+  to,
+  user = {},
+  variables = {},
+  idempotencyKey,
+  client,
+}) {
+  const normalizedType = normalizeAccountType(accountType);
+  const normalizedEmail = String(to || user.email || '').trim().toLowerCase();
+  const templateId = getTemplateId(event, normalizedType);
+  if (!isValidEmail(normalizedEmail)) return { sent: false, skipped: true, reason: 'Recipient email is missing or invalid' };
+  if (!templateId) {
+    logEmailOutcome(event, normalizedType, 'skipped', 'TemplateNotConfigured');
+    return { sent: false, skipped: true, reason: `Missing ${require('./emailTemplates').getTemplateEnvironmentName(event, normalizedType) || 'email template configuration'}` };
+  }
+  if (!getFromAddress()) {
+    logEmailOutcome(event, normalizedType, 'skipped', 'SenderNotConfigured');
+    return { sent: false, skipped: true, reason: 'Missing RESEND_FROM' };
+  }
+
+  const templateVariables = normalizedType === 'seller' && event === 'welcome'
+    ? buildSellerWelcomeTemplateVariables(user)
+    : buildTemplateVariables(normalizedType, user, variables);
+  try {
+    const resend = client || getResendClient();
+    const payload = {
+      from: getFromAddress(),
+      to: [normalizedEmail],
+      template: { id: templateId, variables: templateVariables },
+    };
+    const requestOptions = idempotencyKey ? { idempotencyKey: String(idempotencyKey).slice(0, 256) } : undefined;
+    const result = await resend.emails.send(payload, requestOptions);
+    if (result?.error) {
+      logEmailOutcome(event, normalizedType, 'failed', result.error.name || 'ResendError');
+      return { sent: false, skipped: false, reason: 'Resend rejected the email request' };
+    }
+    const messageId = result?.data?.id || result?.id || null;
+    logEmailOutcome(event, normalizedType, 'sent');
+    return { sent: true, skipped: false, id: messageId };
+  } catch (error) {
+    logEmailOutcome(event, normalizedType, 'failed', error?.name || 'Error');
+    return { sent: false, skipped: false, reason: 'Email delivery failed' };
+  }
+}
+
+function escapeHtml(value) {
+  return String(value || '').replace(/[&<>"']/g, (character) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  })[character]);
+}
+
+async function sendBonanzaWelcomeEmail(record, client) {
+  const result = await sendTemplateEmail({
+    event: 'welcome',
+    accountType: 'general',
+    to: record?.email,
+    user: record,
+    idempotencyKey: `koombo-welcome-general-bonanza-${record?._id || String(record?.email || '').toLowerCase()}`,
+    client,
+  });
+  return result.sent ? result.id || '' : Promise.reject(new Error(result.reason || 'Bonanza email was not sent'));
+}
+
+async function sendRawEmail({ to, subject, html, text, event, accountType = 'general', idempotencyKey, client }) {
+  const normalizedEmail = String(to || '').trim().toLowerCase();
+  if (!isValidEmail(normalizedEmail)) throw new Error('Recipient email is missing or invalid');
+  if (!getFromAddress()) throw new Error('Missing RESEND_FROM');
+  try {
+    const resend = client || getResendClient();
+    const payload = {
+      from: getFromAddress(),
+      to: [normalizedEmail],
+      subject,
+      html,
+      text,
+    };
+    const requestOptions = idempotencyKey ? { idempotencyKey: String(idempotencyKey).slice(0, 256) } : undefined;
+    const result = await resend.emails.send(payload, requestOptions);
+    if (result?.error) {
+      logEmailOutcome(event, accountType, 'failed', result.error.name || 'ResendError');
+      throw new Error('Resend rejected the email request');
+    }
+    logEmailOutcome(event, accountType, 'sent');
+    return { sent: true, id: result?.data?.id || result?.id || null };
+  } catch (error) {
+    if (error.message !== 'Resend rejected the email request') logEmailOutcome(event, accountType, 'failed', error?.name || 'Error');
+    throw error;
+  }
+}
 
 function buildSellerWelcomeTemplateVariables(seller) {
-  const fullName = seller?.fullName || 'Seller';
-  const businessName = seller?.businessName || 'Your business';
-  const categories = Array.isArray(seller?.categories) && seller.categories.length > 0
-    ? seller.categories.join(', ')
-    : 'General';
-
-  const sellerId = seller?._id ? seller._id.toString() : seller?.id || 'unknown';
-
+  const fullName = String(seller?.fullName || seller?.name || '').trim();
+  const firstName = fullName.split(/\s+/).filter(Boolean)[0] || 'there';
   return {
-    FIRST_NAME: fullName.split(' ')[0] || 'Seller',
-    FULL_NAME: fullName,
-    BUSINESS_NAME: businessName,
-    EMAIL: seller?.email || '',
-    PHONE: seller?.phone || 'Not provided',
-    LOCATION: seller?.location || 'Not provided',
-    CATEGORY: categories,
-    SELLER_ID: sellerId,
-    DASHBOARD_URL: process.env.SELLER_DASHBOARD_URL || 'https://koomboapp.com/sellers',
-    BRAND_NAME: 'Koombo',
+    firstName,
+    DASHBOARD_URL: getDashboardUrl('seller', process.env, seller),
   };
-}
-
-async function sendSellerWelcomeEmail(seller) {
-  const fromAddress = process.env.RESEND_FROM_EMAIL || 'Koombo Team <support@koomboapp.com>';
-  const apiKey = process.env.RESEND_API_KEY;
-  const templateId = process.env.RESEND_SELLER_WELCOME_TEMPLATE_ID || 'd747f598-2539-4b12-b700-e939b1e13b6c';
-
-  if (!apiKey) {
-    return { sent: false, skipped: true, reason: 'Missing RESEND_API_KEY' };
-  }
-
-  if (!templateId) {
-    return { sent: false, skipped: true, reason: 'Missing RESEND_SELLER_WELCOME_TEMPLATE_ID' };
-  }
-
-  if (!seller?.email) {
-    return { sent: false, skipped: true, reason: 'Seller email missing' };
-  }
-
-  try {
-    const resend = new Resend(apiKey);
-    const variables = buildSellerWelcomeTemplateVariables(seller);
-
-    const result = await resend.emails.send({
-      from: fromAddress,
-      to: [seller.email],
-      template: {
-        id: templateId,
-        variables,
-      },
-      headers: {
-        'Idempotency-Key': `seller-welcome-${seller._id || seller.id || seller.email}`,
-      },
-    });
-
-    if (result?.error) {
-      console.error('Resend welcome email failed:', result.error);
-      return { sent: false, skipped: false, reason: result.error.message || 'Resend send error' };
-    }
-
-    return { sent: true, skipped: false, id: result?.data?.id || null };
-  } catch (error) {
-    console.error('Resend welcome email exception:', error && error.message ? error.message : error);
-    return { sent: false, skipped: false, reason: error && error.message ? error.message : 'Unknown Resend error' };
-  }
-}
-
-async function sendTelegramLinkCode(email, code) {
-  const apiKey = process.env.RESEND_API_KEY;
-  if (!apiKey) return { sent: false, reason: 'Email service is not configured' };
-  const from = process.env.RESEND_FROM_EMAIL || 'Koombo <no-reply@koombo.app>';
-  const resend = new Resend(apiKey);
-  const result = await resend.emails.send({
-    from,
-    to: [email],
-    subject: 'Your Koombo Telegram connection code',
-    text: `Your Koombo Telegram connection code is ${code}. It expires in 10 minutes. If you did not request this, ignore this email.`,
-  });
-  if (result?.error) throw new Error(result.error.message || 'Email send failed');
-  return { sent: true };
 }
 
 function buildGeneralWelcomeTemplateVariables(user) {
-  const fullName = String(user?.fullName || user?.name || 'Koombo User').trim();
-  const email = String(user?.email || '').trim().toLowerCase();
-  const firstName = fullName.split(/\s+/)[0] || 'there';
-
-  return {
-    FIRST_NAME: firstName,
-    FULL_NAME: fullName,
-    EMAIL: email,
-  };
+  return buildTemplateVariables('general', user);
 }
 
-async function sendGeneralWelcomeEmail(user) {
-  const apiKey = process.env.RESEND_API_KEY;
-  const templateId = process.env.RESEND_GENERAL_WELCOME_TEMPLATE_ID;
-  const fromAddress = process.env.RESEND_FROM_EMAIL || 'Koombo Team <support@koomboapp.com>';
-  const email = String(user?.email || '').trim().toLowerCase();
+async function sendSellerWelcomeEmail(seller, options = {}) {
+  return sendTemplateEmail({ ...options, accountType: 'seller', event: 'welcome', to: seller?.email, user: seller });
+}
 
-  if (!apiKey) return { sent: false, skipped: true, reason: 'Missing RESEND_API_KEY' };
-  if (!templateId) return { sent: false, skipped: true, reason: 'Missing RESEND_GENERAL_WELCOME_TEMPLATE_ID' };
-  if (!email) return { sent: false, skipped: true, reason: 'General-user email missing' };
+async function sendGeneralWelcomeEmail(user, options = {}) {
+  return sendTemplateEmail({ ...options, accountType: 'general', event: 'welcome', to: user?.email, user });
+}
 
-  try {
-    const resend = new Resend(apiKey);
-    const result = await resend.emails.send({
-      from: fromAddress,
-      to: [email],
-      template: {
-        id: templateId,
-        variables: buildGeneralWelcomeTemplateVariables({ ...user, email }),
-      },
-      headers: {
-        'Idempotency-Key': `general-welcome-${user._id || user.id || email}`,
-      },
-    });
+async function sendConnectorWelcomeEmail(connector, options = {}) {
+  return sendTemplateEmail({ ...options, accountType: 'connector', event: 'welcome', to: connector?.email, user: connector });
+}
 
-    if (result?.error) {
-      console.error('[general-welcome-email]', result.error);
-      return { sent: false, skipped: false, reason: result.error.message || 'Resend send error' };
-    }
+async function sendVerificationEmail(user, accountType = 'general', verificationUrl) {
+  return sendTemplateEmail({ accountType, event: 'verification', to: user?.email, user, variables: { VERIFICATION_URL: verificationUrl || '' } });
+}
 
-    return { sent: true, skipped: false, id: result?.data?.id || null };
-  } catch (error) {
-    console.error('[general-welcome-email]', error?.message || error);
-    return { sent: false, skipped: false, reason: error?.message || 'Unknown Resend error' };
-  }
+async function sendPasswordResetEmail(user, resetPasswordUrl) {
+  return sendTemplateEmail({ accountType: 'general', event: 'password_reset', to: user?.email, user, variables: { RESET_PASSWORD_URL: resetPasswordUrl || '' } });
+}
+
+async function sendSellerApprovalEmail(seller) {
+  return sendTemplateEmail({ accountType: 'seller', event: 'approval', to: seller?.email, user: seller });
+}
+
+async function sendSellerRejectionEmail(seller, reason) {
+  return sendTemplateEmail({ accountType: 'seller', event: 'rejection', to: seller?.email, user: seller, variables: { REJECTION_REASON: reason || '' } });
+}
+
+async function sendOrderConfirmationEmail(user, order) {
+  return sendTemplateEmail({ accountType: 'general', event: 'order_confirmation', to: user?.email, user, variables: { ORDER_ID: order?.id || order?._id || '', ORDER_TOTAL: order?.total ?? '' } });
+}
+
+async function sendPaymentConfirmationEmail(user, payment) {
+  return sendTemplateEmail({ accountType: 'general', event: 'payment_confirmation', to: user?.email, user, variables: { ORDER_ID: payment?.orderId || '', ORDER_TOTAL: payment?.amount ?? '' } });
+}
+
+async function sendTelegramLinkCode(email, code) {
+  return sendRawEmail({
+    to: email,
+    subject: 'Your Koombo Telegram connection code',
+    text: `Your Koombo Telegram connection code is ${String(code)}. It expires in 10 minutes. If you did not request this, ignore this email.`,
+    html: `<p>Your Koombo Telegram connection code is <strong>${escapeHtml(code)}</strong>. It expires in 10 minutes. If you did not request this, ignore this email.</p>`,
+    event: 'telegram-link-code',
+    accountType: 'seller',
+  });
 }
 
 module.exports = {
+  getResendClient,
+  sendTemplateEmail,
+  sendRawEmail,
+  sendBonanzaWelcomeEmail,
   buildSellerWelcomeTemplateVariables,
-  sendSellerWelcomeEmail,
   buildGeneralWelcomeTemplateVariables,
+  sendSellerWelcomeEmail,
   sendGeneralWelcomeEmail,
+  sendConnectorWelcomeEmail,
+  sendVerificationEmail,
+  sendPasswordResetEmail,
+  sendSellerApprovalEmail,
+  sendSellerRejectionEmail,
+  sendOrderConfirmationEmail,
+  sendPaymentConfirmationEmail,
   sendTelegramLinkCode,
 };

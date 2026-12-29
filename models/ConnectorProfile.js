@@ -19,6 +19,12 @@ const connectorProfileSchema = new mongoose.Schema({
   status: { type: String, enum: ['active', 'disabled'], default: 'active' },
   authProvider: { type: String, enum: ['local','google'], default: 'local' },
   googleId: { type: String, trim: true, unique: true, sparse: true, select: false },
+  welcomeEmailSent: { type: Boolean, default: false },
+  welcomeEmailAttempted: { type: Boolean, default: false },
+  welcomeEmailSentAt: Date,
+  welcomeEmailAttemptedAt: Date,
+  welcomeEmailMessageId: { type: String, default: '' },
+  welcomeEmailError: { type: String, default: '' },
   createdAt: { type: Date, default: Date.now },
   updatedAt: { type: Date, default: Date.now },
 });

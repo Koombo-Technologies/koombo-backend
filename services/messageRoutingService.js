@@ -7,6 +7,7 @@ const Listing = require('../models/Listing');
 const Seller = require('../models/Seller');
 const TelegramMessageMapping = require('../models/TelegramMessageMapping');
 const telegramService = require('./telegramService');
+const pushNotificationService = require('./pushNotificationService');
 
 function emitConversationUpdate(conversation, event = 'conversation:updated', payload = {}) {
   const socketServer = global.__koomboSocketServer;
@@ -85,6 +86,7 @@ async function saveBuyerMessage({ buyerId, listingId, text, attachments = [], bu
   const cleanText = String(text || '').trim().slice(0, 5000);
   if (!cleanText) throw new Error('Message text is required');
   const conv = await findOrCreateConversation({ buyerId, listingId });
+  const isProductEnquiry = !String(conv.lastMessage || '').trim();
   let message;
   try {
     message = await Message.create({
@@ -144,12 +146,31 @@ async function saveBuyerMessage({ buyerId, listingId, text, attachments = [], bu
     updatedConversation = await updatedConversation.lean();
   }
   const finalConversation = updatedConversation || conv;
+  const deliveredMessage = message.toObject();
+  deliveredMessage.deliveredAt = deliveredMessage.deliveredAt || new Date();
+  try { await Message.updateOne({ _id: message._id }, { $set: { deliveredAt: deliveredMessage.deliveredAt } }); } catch {}
   emitConversationUpdate(finalConversation, 'conversation:updated', {
     eventType: 'buyer_message',
-    message: message.toObject(),
+    message: deliveredMessage,
     buyerName: String(buyerName || '').trim().slice(0, 80),
   });
-  return { conversation: finalConversation, message: message.toObject(), buyerName: String(buyerName || '').trim().slice(0, 80) };
+  try {
+    await pushNotificationService.sendTo({
+      role: 'seller',
+      principalId: String(finalConversation.sellerId),
+      category: isProductEnquiry ? 'enquiries' : 'messages',
+      payload: {
+        title: isProductEnquiry ? 'New product enquiry' : 'New customer message',
+        body: isProductEnquiry ? 'A customer asked about one of your products.' : 'A customer sent you a message. Open your inbox to reply.',
+        tag: `koombo-message-${String(finalConversation._id)}`,
+        url: `/seller/dashboard/${encodeURIComponent(String(finalConversation.sellerId))}?tab=Messages`,
+        timestamp: new Date(deliveredMessage.createdAt || Date.now()).getTime(),
+      },
+    });
+  } catch (error) {
+    console.warn('[push] seller notification failed:', error?.message || error);
+  }
+  return { conversation: finalConversation, message: deliveredMessage, buyerName: String(buyerName || '').trim().slice(0, 80) };
 }
 
 const CEDIS = 'GH₵';
@@ -316,6 +337,35 @@ async function getBuyerConversationMessages(buyerId, conversationId, { limit = 5
   return { conversation, messages };
 }
 
+async function markConversationRead({ principalType, principalId, conversationId }) {
+  const conversationIdText = String(conversationId || '').trim();
+  const normalizedPrincipalId = String(principalId || '').trim();
+  if (!mongoose.Types.ObjectId.isValid(conversationIdText) || !normalizedPrincipalId) return null;
+
+  const query = { _id: conversationIdText };
+  if (principalType === 'seller') query.sellerId = normalizedPrincipalId;
+  else query.buyerId = normalizedPrincipalId;
+
+  const conversation = await Conversation.findOne(query).lean();
+  if (!conversation) return null;
+  const readAt = new Date();
+  const incomingSender = principalType === 'seller' ? 'buyer' : 'seller';
+  await Message.updateMany(
+    { conversationId: conversation._id, senderType: incomingSender, readAt: null },
+    { $set: { readAt } }
+  );
+
+  const socketServer = global.__koomboSocketServer;
+  if (socketServer) {
+    socketServer.to(`conversation:${conversationIdText}`).emit('message:read', {
+      conversationId: conversationIdText,
+      readBy: principalType,
+      readAt: readAt.toISOString(),
+    });
+  }
+  return { conversationId: conversationIdText, readAt };
+}
+
 module.exports = {
   findOrCreateConversation,
   saveBuyerMessage,
@@ -326,4 +376,5 @@ module.exports = {
   replyToBuyer,
   postSellerReply,
   getBuyerConversationMessages,
+  markConversationRead,
 };
