@@ -62,6 +62,12 @@ async function findOrCreateConversation({ buyerId, listingId }) {
     throw new Error('This Koombo listing is unavailable for messages');
   }
   const sellerId = listing.sellerId;
+  const seller = await Seller.findById(sellerId).select('messagingConsent').lean();
+  if (seller && ['requested', 'disabled'].includes(seller.messagingConsent)) {
+    const error = new Error('This seller has not enabled buyer messages.');
+    error.code = 'SELLER_MESSAGING_CONSENT_REQUIRED';
+    throw error;
+  }
   const existingConversationQuery = { buyerId: normalizedBuyerId, sellerId, listingId: normalizedListingId, status: 'open' };
   let existingConversation = await Conversation.findOne(existingConversationQuery);
   let conv = existingConversation && typeof existingConversation.lean === 'function'
@@ -262,19 +268,33 @@ async function getConversation(sellerId, conversationId) {
   return Conversation.findOne({ _id: conversationId, sellerId, status: 'open' }).lean();
 }
 
-async function replyToBuyer(sellerId, conversationId, text) {
+async function replyToBuyer(sellerId, conversationId, text, clientMutationId = '') {
   const cleanText = String(text || '').trim().slice(0, 5000);
   if (!cleanText) throw new Error('Reply text is required');
   const conversation = await getConversation(sellerId, conversationId);
   if (!conversation) throw new Error('Conversation not found or not owned by this seller');
-  return postSellerReply({ sellerId, conversation, text: cleanText, channel: 'telegram' });
+  const mutationId = String(clientMutationId || '').trim();
+  if (mutationId && !/^[a-zA-Z0-9_-]{16,100}$/.test(mutationId)) throw new Error('Reply mutation ID is invalid');
+  if (mutationId) {
+    const existing = await Message.findOne({ senderType: 'seller', senderId: sellerId, clientMutationId: mutationId }).lean();
+    if (existing) return { conversation, message: existing, delivered: true, duplicate: true };
+  }
+  try {
+    return await postSellerReply({ sellerId, conversation, text: cleanText, channel: 'koombo', clientMutationId: mutationId || undefined });
+  } catch (error) {
+    if (mutationId && error?.code === 11000) {
+      const existing = await Message.findOne({ senderType: 'seller', senderId: sellerId, clientMutationId: mutationId }).lean();
+      if (existing) return { conversation, message: existing, delivered: true, duplicate: true };
+    }
+    throw error;
+  }
 }
 
 /**
  * Saves a seller reply and pushes it to the buyer in real time. Shared by the
  * Telegram reply flow and the seller dashboard so both behave the same way.
  */
-async function postSellerReply({ sellerId, conversation, text, channel = 'telegram' }) {
+async function postSellerReply({ sellerId, conversation, text, channel = 'telegram', clientMutationId }) {
   const cleanText = String(text || '').trim().slice(0, 5000);
   if (!cleanText) throw new Error('Reply text is required');
   const message = await Message.create({
@@ -283,6 +303,7 @@ async function postSellerReply({ sellerId, conversation, text, channel = 'telegr
     senderId: sellerId,
     text: cleanText,
     channel,
+    ...(clientMutationId ? { clientMutationId } : {}),
   });
   let updatedConversation;
   try {

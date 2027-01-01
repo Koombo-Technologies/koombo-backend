@@ -64,8 +64,15 @@ async function verifyGoogleCredential(idToken) {
     };
   } catch (cause) {
     if (cause?.status) throw cause;
-    const error = new Error('Google sign-in could not verify this account.');
-    error.status = 401;
+    const transient = Boolean(
+      cause?.response?.status >= 500 ||
+      ['ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED'].includes(cause?.code) ||
+      /fetch failed|network|timed? ?out|socket|temporarily unavailable/i.test(String(cause?.message || ''))
+    );
+    const error = new Error(transient
+      ? 'Google verification is temporarily unavailable. Please try again.'
+      : 'Google sign-in could not verify this account.');
+    error.status = transient ? 502 : 401;
     error.cause = cause;
     throw error;
   }

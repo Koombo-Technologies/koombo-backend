@@ -32,6 +32,9 @@ const sellerSchema = new mongoose.Schema({
     lowercase: true,
     trim: true,
   },
+  // Normalized key provides atomic duplicate protection for new accounts while
+  // older records remain readable until they are naturally updated.
+  emailKey: { type: String, lowercase: true, trim: true, select: false },
   passwordHash: { type: String, select: false },
   authProvider: { type: String, enum: ['local', 'google'], default: 'local' },
   googleId: { type: String, select: false },
@@ -40,6 +43,9 @@ const sellerSchema = new mongoose.Schema({
   bio: { type: String, trim: true, maxlength: 240, default: '' },
   avatarUrl: { type: String, trim: true, maxlength: 2048, default: '' },
   coverUrl: { type: String, trim: true, maxlength: 2048, default: '' },
+  // Mobile-money and bank payout data is encrypted before persistence and is
+  // never included in public seller projections.
+  payoutDetailsEncrypted: { type: String, select: false, default: '' },
   sellerType: {
     type: String,
     default: 'student',
@@ -52,6 +58,20 @@ const sellerSchema = new mongoose.Schema({
     type: String,
     enum: ['pending', 'active', 'rejected'],
     default: 'pending',
+  },
+  verificationReason: { type: String, trim: true, maxlength: 500, default: '' },
+  verificationReviewedAt: { type: Date, default: null },
+  verificationReviewedBy: { type: String, trim: true, maxlength: 80, default: '' },
+  verificationHistory: [{
+    status: { type: String, enum: ['active', 'rejected'], required: true },
+    reason: { type: String, trim: true, maxlength: 500, default: '' },
+    adminUsername: { type: String, trim: true, maxlength: 80, required: true },
+    createdAt: { type: Date, default: Date.now },
+  }],
+  messagingConsent: {
+    type: String,
+    enum: ['requested', 'enabled', 'disabled'],
+    default: 'enabled',
   },
   telegramConnected: {
     type: Boolean,
@@ -116,7 +136,12 @@ const sellerSchema = new mongoose.Schema({
 });
 
 sellerSchema.pre('save', function() {
+  if (this.isModified('email') || !this.emailKey) {
+    this.emailKey = String(this.email || '').trim().toLowerCase();
+  }
   this.updatedAt = new Date();
 });
+
+sellerSchema.index({ emailKey: 1 }, { unique: true, sparse: true, name: 'seller_email_key_unique' });
 
 module.exports = mongoose.model('Seller', sellerSchema);

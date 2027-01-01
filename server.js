@@ -12,6 +12,7 @@ const express = require('express');
 const http = require('node:http');
 const { Server: SocketIOServer } = require('socket.io');
 const mongoose = require('mongoose');
+const jwt = require('jsonwebtoken');
 const cors = require('cors');
 const dotenv = require('dotenv');
 const rateLimit = require('express-rate-limit');
@@ -78,9 +79,12 @@ const allowedOrigins = [
 
   'http://localhost:3000',
   'http://localhost:3001',
+  'http://localhost:3002',
 
   'https://unimart-listing.vercel.app',
   'https://unimart-admin-ecru.vercel.app',
+  'https://koomboapp.com',
+  'https://www.koomboapp.com',
 
   'https://unimart-backend-f4ss.onrender.com',
   'https://unimart-backend-2.onrender.com',
@@ -268,7 +272,6 @@ const sellerRegistrationLimiter = rateLimit({
 // ── Database ──────────────────────────────────────────────────────────────────
 
 const LOCAL_MONGODB_URI = 'mongodb://localhost:27017/unimart';
-const MONGODB_URI = process.env.MONGODB_URI || LOCAL_MONGODB_URI;
 
 async function connectDatabase() {
   if (mongoose.connection.readyState === 1) {
@@ -276,10 +279,13 @@ async function connectDatabase() {
     return;
   }
 
-  const candidateUris = [
-    process.env.MONGODB_URI,
-    LOCAL_MONGODB_URI,
-  ].filter(Boolean);
+  const candidateUris = process.env.NODE_ENV === 'production'
+    ? [process.env.MONGODB_URI].filter(Boolean)
+    : [process.env.MONGODB_URI, LOCAL_MONGODB_URI].filter(Boolean);
+
+  if (!candidateUris.length) {
+    throw new Error('MONGODB_URI must be configured for production; refusing to connect to a local database.');
+  }
 
   let lastError = null;
 
@@ -293,6 +299,11 @@ async function connectDatabase() {
         socketTimeoutMS: 45000,
         maxPoolSize: 10,
       });
+
+      await Seller.collection.createIndex(
+        { emailKey: 1 },
+        { unique: true, sparse: true, name: 'seller_email_key_unique' },
+      );
 
       console.log('✅ MongoDB connected');
       console.log(`📦 MongoDB database: ${mongoose.connection.name}`);
@@ -408,6 +419,17 @@ try {
   console.warn('Seller auth routes not mounted:', e && e.message);
 }
 try {
+  app.use('/api/media', require('./routes/media'));
+} catch (e) {
+  console.warn('Persistent media route not mounted:', e && e.message);
+}
+try {
+  // Keep the seller-authenticated AI analysis endpoint available to the Seller Next app.
+  app.use('/api/listings/ai-analyze', require('./routes/listing-ai'));
+} catch (e) {
+  console.warn('Seller listing AI route not mounted:', e && e.message);
+}
+try {
   app.use('/api/admin/notifications', require('./routes/seller-notifications'));
 } catch (e) {
   console.warn('Seller notification administration routes not mounted:', e && e.message);
@@ -470,6 +492,15 @@ function sendSellerPush({ sellerId, category, title, body, tag, tab = 'Profile' 
       timestamp: Date.now(),
     },
   }).catch((error) => console.warn('[push] seller event notification failed:', error?.message || error));
+}
+
+function emitAdminListingEvent(event, listingOrId) {
+  const socketServer = global.__koomboSocketServer;
+  if (!socketServer) return;
+  const isDocument = listingOrId && typeof listingOrId === 'object';
+  socketServer.to('admin:listings').emit(event, isDocument
+    ? { listing: typeof listingOrId.toObject === 'function' ? listingOrId.toObject() : listingOrId }
+    : { listingId: String(listingOrId || '') });
 }
 
 async function uploadFileToCloudinary(file) {
@@ -745,6 +776,17 @@ function sanitizeMediaArray(media) {
       };
     })
     .filter(Boolean);
+}
+
+function isConfiguredCloudinaryUrl(value) {
+  const cloudName = String(process.env.CLOUDINARY_CLOUD_NAME || '').trim();
+  if (!cloudName || typeof value !== 'string') return false;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && url.hostname === 'res.cloudinary.com' && url.pathname.startsWith(`/${cloudName}/`);
+  } catch {
+    return false;
+  }
 }
 
 const TELEGRAM_CATEGORY_CONFIG = {
@@ -2024,6 +2066,7 @@ app.post(
           ...(linkedConnector ? { connectorProfileId: linkedConnector._id } : {}),
 
           status: 'pending',
+          messagingConsent: 'requested',
 
           telegramConnected: false,
 
@@ -3908,6 +3951,7 @@ app.get(
 
 app.post(
   '/api/listings/:id/video',
+  require('./routes/hero').requireAdmin,
   upload.single('video'),
   async (req, res) => {
     try {
@@ -3943,6 +3987,8 @@ app.post(
         uploadedAt: new Date()
       });
       await listing.save();
+
+      emitAdminListingEvent('admin:listing-updated', listing);
 
       return res.json({ success: true, data: listing, videoUrl, message: 'Video uploaded and attached to listing' });
     } catch (err) {
@@ -4037,6 +4083,9 @@ app.get(
         limit = 100,
         page = 1,
         sellerId,
+        category,
+        userType,
+        search,
       } = req.query;
 
       // Seller filtered queries include pending/private listings, so they must
@@ -4069,7 +4118,7 @@ app.get(
 
       const query = sellerId
         ? {
-            ...buildListingQuery({ status }),
+            ...buildListingQuery({ status, category, userType, search }),
             // Match older listings that predate sellerId persistence by their
             // verified seller email, while keeping the query scoped to owner.
             $and: [
@@ -4081,7 +4130,7 @@ app.get(
               },
             ],
           }
-        : buildListingQuery({ status });
+        : buildListingQuery({ status, category, userType, search });
 
       const skip =
         (safePage - 1) *
@@ -4109,11 +4158,13 @@ app.get(
         data: listings,
         total,
         page: safePage,
-        pages:
-          Math.ceil(
-            total /
-              safeLimit
-          ),
+        pages: Math.ceil(total / safeLimit),
+        pagination: {
+          total,
+          page: safePage,
+          limit: safeLimit,
+          pages: Math.ceil(total / safeLimit),
+        },
       });
     } catch (err) {
       console.error(
@@ -4231,14 +4282,16 @@ app.post(
     try {
       const body =
         req.body || {};
-      if (body.sellerId) {
+      const hasSellerId = Boolean(String(body.sellerId || '').trim());
+      if (hasSellerId) {
         const sellerAuth = require('./routes/seller-auth');
         const authSeller = await sellerAuth.authenticate(req);
-        if (authSeller) {
-          req.seller = authSeller;
-          if (String(req.seller._id) !== String(body.sellerId)) {
-            return res.status(403).json({ success: false, error: 'You cannot create listings for this seller.' });
-          }
+        if (!authSeller) {
+          return res.status(401).json({ success: false, error: 'Seller sign-in required.' });
+        }
+        req.seller = authSeller;
+        if (String(req.seller._id) !== String(body.sellerId)) {
+          return res.status(403).json({ success: false, error: 'You cannot create listings for this seller.' });
         }
       }
       const uploadedFiles = Array.isArray(req.files) ? req.files : [];
@@ -4248,11 +4301,11 @@ app.post(
       for (const file of uploadedFiles) {
         try {
           const uploaded = await uploadFileToCloudinary(file);
-          if (uploaded) {
-            uploadedMedia.push(uploaded);
-          }
+          if (!uploaded?.secure_url || !uploaded?.public_id) throw new Error('Persistent media storage did not return an asset URL.');
+          uploadedMedia.push(uploaded);
         } catch (error) {
           console.error('❌ Cloudinary upload failed for listing media:', error);
+          return res.status(502).json({ success: false, error: 'Could not save product media to persistent storage. Please retry.' });
         }
       }
 
@@ -4319,6 +4372,17 @@ app.post(
         ...uploadedMedia,
         ...sanitizeMediaArray(body.media),
       ]);
+
+      if (req.seller) {
+        const suppliedMediaUrls = [
+          ...explicitImageUrls,
+          ...explicitVideoUrls,
+          ...(Array.isArray(body.media) ? body.media.map((entry) => entry?.secure_url || entry?.url).filter(Boolean) : []),
+        ];
+        if (suppliedMediaUrls.some((url) => !isConfiguredCloudinaryUrl(url))) {
+          return res.status(400).json({ success: false, error: 'Seller listing media must be uploaded to the configured persistent Cloudinary storage.' });
+        }
+      }
 
       const mediaImageUrls = [
         ...explicitImageUrls,
@@ -4389,6 +4453,53 @@ app.post(
             body.category
           ),
 
+        subcategory:
+          body.subcategory
+            ? sanitizeInput(
+                body.subcategory
+              )
+            : undefined,
+
+        model:
+          body.model
+            ? sanitizeInput(body.model)
+            : undefined,
+
+        size:
+          body.size
+            ? sanitizeInput(body.size)
+            : undefined,
+
+        color:
+          body.color
+            ? sanitizeInput(body.color)
+            : undefined,
+
+        material:
+          body.material
+            ? sanitizeInput(body.material)
+            : undefined,
+
+        storage:
+          body.storage
+            ? sanitizeInput(body.storage)
+            : undefined,
+
+        ram:
+          body.ram
+            ? sanitizeInput(body.ram)
+            : undefined,
+
+        author:
+          body.author
+            ? sanitizeInput(body.author)
+            : undefined,
+
+        productDetails:
+          body.productDetails && typeof body.productDetails === 'object' && !Array.isArray(body.productDetails)
+            ? body.productDetails
+            : {},
+
         brand:
           body.brand
             ? sanitizeInput(
@@ -4397,8 +4508,13 @@ app.post(
             : undefined,
 
         condition:
-          body.condition ||
-          'Good',
+          body.condition === 'Used - like new'
+            ? 'Like New'
+            : body.condition === 'Used - good'
+              ? 'Good'
+              : body.condition === 'Used - fair'
+                ? 'Fair'
+                : body.condition || 'Good',
 
         conditionNotes:
           body.conditionNotes
@@ -4409,6 +4525,11 @@ app.post(
 
         price:
           Number(body.price),
+
+        stock:
+          Number.isFinite(Number(body.stock))
+            ? Math.max(0, Math.floor(Number(body.stock)))
+            : 0,
 
         discount:
           body.discount
@@ -4504,6 +4625,8 @@ app.post(
         );
 
       await listing.save();
+
+      emitAdminListingEvent('admin:listing-created', listing);
 
       console.log(
         `✅ Listing created: ${listing.title} (ID: ${listing._id})`
@@ -4674,7 +4797,12 @@ app.post(
       // replyToBuyer re-checks ownership (getConversation filters by seller)
       // and emits the same socket events as a Telegram reply, so buyers get
       // the answer identically from either channel.
-      const { message } = await MessageRoutingService.replyToBuyer(authSeller._id, req.params.id, text);
+      const { message } = await MessageRoutingService.replyToBuyer(
+        authSeller._id,
+        req.params.id,
+        text,
+        req.body?.clientMutationId,
+      );
       return res.status(201).json({
         success: true,
         message: {
@@ -4762,8 +4890,9 @@ app.post(
           err.message
       );
 
-      return res.status(500).json({
+      return res.status(err?.code === 'SELLER_MESSAGING_CONSENT_REQUIRED' ? 403 : 500).json({
         success: false,
+        ...(err?.code === 'SELLER_MESSAGING_CONSENT_REQUIRED' ? { code: err.code } : {}),
         error:
           err.message ||
           'Unable to send message',
@@ -4819,6 +4948,8 @@ app.patch(
           tab: 'Listings',
         });
       }
+
+      emitAdminListingEvent('admin:listing-updated', listing);
 
       return res.json({
         success: true,
@@ -4887,6 +5018,8 @@ app.patch(
         });
       }
 
+      emitAdminListingEvent('admin:listing-updated', listing);
+
       return res.json({
         success: true,
         data: listing,
@@ -4900,11 +5033,11 @@ app.patch(
   }
 );
 
-// ── Admin listing edits (admin only; sellers use /api/sellers dashboard) ──────
+// ── Listing edits (admin or owning seller) ────────────────────────────────────
 
 app.patch(
   '/api/listings/:id',
-  requireAdminAuth,
+  requireAdminOrSellerOwner,
   async (req, res) => {
     try {
       const editableFields = ['title', 'description', 'price', 'category', 'condition', 'location', 'stock'];
@@ -4919,6 +5052,20 @@ app.patch(
         return res.status(400).json({ success: false, error: 'No editable listing fields were provided' });
       }
 
+      const currentListing = await Listing.findById(req.params.id);
+      if (!currentListing) {
+        return res.status(404).json({ success: false, error: 'Listing not found' });
+      }
+      const listingSellerId = String(currentListing.sellerId || '');
+      const listingSellerEmail = String(currentListing.sellerEmail || '').trim().toLowerCase();
+      const sellerOwnsListing = req.sellerId && (
+        listingSellerId === req.sellerId ||
+        (!listingSellerId && req.sellerEmail && listingSellerEmail === req.sellerEmail)
+      );
+      if (req.sellerId && !sellerOwnsListing) {
+        return res.status(403).json({ success: false, error: 'You can only edit your own listings.' });
+      }
+
       const listing = await Listing.findByIdAndUpdate(
         req.params.id,
         { $set: updates },
@@ -4927,6 +5074,7 @@ app.patch(
       if (!listing) {
         return res.status(404).json({ success: false, error: 'Listing not found' });
       }
+      emitAdminListingEvent('admin:listing-updated', listing);
       return res.json({ success: true, data: listing });
     } catch (err) {
       console.error('Admin listing edit failed:', err);
@@ -5014,6 +5162,8 @@ app.patch(
         });
       }
 
+      emitAdminListingEvent('admin:listing-updated', listing);
+
       return res.json({
         success: true,
         data: listing,
@@ -5041,10 +5191,17 @@ app.delete(
             'Listing not found',
         });
       }
-      if (req.sellerId && String(listing.sellerId) !== String(req.sellerId)) {
+      const listingSellerId = String(listing.sellerId || '');
+      const listingSellerEmail = String(listing.sellerEmail || '').trim().toLowerCase();
+      const sellerOwnsListing = req.sellerId && (
+        listingSellerId === String(req.sellerId) ||
+        (!listingSellerId && req.sellerEmail && listingSellerEmail === req.sellerEmail)
+      );
+      if (req.sellerId && !sellerOwnsListing) {
         return res.status(403).json({ success: false, error: 'You can only delete your own listings.' });
       }
       await Listing.deleteOne({ _id: listing._id });
+      emitAdminListingEvent('admin:listing-deleted', listing._id);
 
       return res.json({
         success: true,
@@ -5692,12 +5849,41 @@ async function startServer() {
     global.__koomboSocketServer = socketServer;
 
     socketServer.on('connection', (socket) => {
+      const sellerToken = String(socket.handshake.auth?.token || '').trim();
+      let authenticatedSeller = false;
+      if (sellerToken) {
+        try {
+          const claims = jwt.verify(sellerToken, process.env.JWT_SECRET || 'dev-secret');
+          if (claims.role === 'seller' && claims.id) {
+            socket.data.sellerId = String(claims.id);
+            authenticatedSeller = true;
+            socket.join(`seller-notifications:${socket.data.sellerId}`);
+            socket.join(`seller-verification:${socket.data.sellerId}`);
+          }
+        } catch {
+          // Keep the existing general-purpose messaging socket behavior; an
+          // invalid seller token simply receives no private notification room.
+        }
+        try {
+          const adminSecret = process.env.ADMIN_JWT_SECRET || process.env.JWT_SECRET || process.env.BACKEND_SECRET;
+          if (adminSecret) {
+            const claims = jwt.verify(sellerToken, adminSecret);
+            if (claims.admin) {
+              socket.data.admin = true;
+              socket.join('admin:seller-verification');
+              socket.join('admin:listings');
+            }
+          }
+        } catch {
+          // Invalid or non-admin tokens do not enter admin event rooms.
+        }
+      }
       const requestedUserId = socket.handshake.auth?.userId;
       const userId = typeof requestedUserId === 'string' && requestedUserId.trim()
         ? requestedUserId.trim().slice(0, 120)
         : `anon-${Date.now()}`;
       socket.data.userId = userId;
-      socket.data.authenticated = false;
+      socket.data.authenticated = authenticatedSeller;
 
       socket.on('health:ping', () => {
         socket.emit('health:pong', {

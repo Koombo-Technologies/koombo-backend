@@ -138,6 +138,7 @@ test('Telegram linking accepts findOneAndUpdate results without a document save 
 
 test('buyer message saves emit a conversation update event to buyer and seller rooms', async () => {
   const originalListingFindById = Listing.findById;
+  const originalSellerFindById = Seller.findById;
   const originalConversationFindOne = Conversation.findOne;
   const originalConversationCreate = Conversation.create;
   const originalMessageCreate = MessageRoutingService.__proto__ ? null : null;
@@ -156,6 +157,7 @@ test('buyer message saves emit a conversation update event to buyer and seller r
   };
 
   Listing.findById = async () => ({ sellerId: 'seller-9', status: 'active', isActive: true });
+  Seller.findById = () => ({ select: () => ({ lean: async () => ({ messagingConsent: 'enabled' }) }) });
   Conversation.findOne = async () => ({ _id: 'conv-123', buyerId: 'buyer-7', sellerId: 'seller-9', listingId: 'listing-9', status: 'open' });
   Conversation.create = async () => ({ _id: 'conv-123', buyerId: 'buyer-7', sellerId: 'seller-9', listingId: 'listing-9', status: 'open', toObject: () => ({ _id: 'conv-123', buyerId: 'buyer-7', sellerId: 'seller-9', listingId: 'listing-9', status: 'open' }) });
   Conversation.updateOne = async () => ({ ok: true });
@@ -174,9 +176,26 @@ test('buyer message saves emit a conversation update event to buyer and seller r
     assert.ok(events.some((event) => event.room === 'seller:seller-9' && event.event === 'conversation:updated'));
   } finally {
     Listing.findById = originalListingFindById;
+    Seller.findById = originalSellerFindById;
     Conversation.findOne = originalConversationFindOne;
     Conversation.create = originalConversationCreate;
     Conversation.updateOne = originalUpdateOne;
     global.__koomboSocketServer = previousSocket;
+  }
+});
+
+test('buyer messages are blocked until the seller accepts requested messaging consent', async () => {
+  const originalListingFindById = Listing.findById;
+  const originalSellerFindById = Seller.findById;
+  Listing.findById = async () => ({ sellerId: 'seller-requested', status: 'active', isActive: true });
+  Seller.findById = () => ({ select: () => ({ lean: async () => ({ messagingConsent: 'requested' }) }) });
+  try {
+    await assert.rejects(
+      MessageRoutingService.saveBuyerMessage({ buyerId: 'buyer-7', listingId: 'listing-9', text: 'Hello' }),
+      (error) => error.code === 'SELLER_MESSAGING_CONSENT_REQUIRED',
+    );
+  } finally {
+    Listing.findById = originalListingFindById;
+    Seller.findById = originalSellerFindById;
   }
 });

@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const ConnectorProfile = require('../models/ConnectorProfile');
 const Seller = require('../models/Seller');
@@ -20,6 +21,26 @@ const {
 } = require('../services/connectorLedgerService');
 const CONNECTOR_JWT_SECRET = process.env.CONNECTOR_JWT_SECRET || process.env.JWT_SECRET || 'dev-connector-secret';
 const { requireAdmin: requireAdminJwt } = require('./hero');
+
+function csvCell(value) {
+  let text = value === null || value === undefined ? '' : String(value);
+  if (/^[=+@\-\t\r]/.test(text)) text = `'${text}`;
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
+function csvResponse(res, filename, headers, rows) {
+  const content = [headers, ...rows].map((row) => row.map(csvCell).join(',')).join('\r\n');
+  res.set({
+    'Content-Type': 'text/csv; charset=utf-8',
+    'Content-Disposition': `attachment; filename="${filename}"`,
+    'Cache-Control': 'private, no-store',
+  });
+  return res.send(`\uFEFF${content}`);
+}
+
+function emailPattern(email) {
+  return { $regex: `^${String(email).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' };
+}
 
 function authorizeConnector(req, res) {
   if (!mongoose.Types.ObjectId.isValid(String(req.params.id || ''))) {
@@ -131,7 +152,7 @@ router.get('/:id/recruited-sellers', async (req, res) => {
     const salesBySeller = new Map(sales.map((row) => [String(row._id), row]));
     const sellerRows = sellers.map((seller) => {
       const metrics = salesBySeller.get(String(seller._id)) || { totalSales: 0, totalValue: 0 };
-      return { id: seller._id, businessName: seller.businessName || '', ownerName: seller.fullName, joinedAt: seller.createdAt, totalSales: metrics.totalSales, totalEarningsForConnector: metrics.totalValue * 0.01, status: seller.status };
+      return { id: seller._id, businessName: seller.businessName || '', ownerName: seller.fullName, joinedAt: seller.createdAt, totalSales: metrics.totalSales, totalEarningsForConnector: metrics.totalValue * 0.05, status: seller.status };
     });
     const pendingVisits = await Referral.find({ referralCode: connector.referralCode, visitorId: { $exists: true }, businessId: { $exists: false } }).sort({ lastClickedAt: -1 }).lean();
     const visitRows = pendingVisits.map((visit) => ({
@@ -468,6 +489,129 @@ router.post('/paystack/webhook', async (req, res) => {
   }
 });
 
+router.get('/admin/accounts/export.csv', requireAdminJwt, async (_req, res) => {
+  try {
+    const accounts = await ConnectorProfile.find({}).select('fullName email username status authProvider referralCode createdAt updatedAt sellerId').sort({ createdAt: -1 }).lean();
+    const headers = ['Name', 'Email', 'Username', 'Account type', 'Status', 'Auth provider', 'Referral code', 'Joined at', 'Updated at'];
+    const rows = accounts.map((account) => [
+      account.fullName,
+      account.email,
+      account.username,
+      account.sellerId ? 'seller-linked user' : 'user',
+      account.status,
+      account.authProvider,
+      account.referralCode,
+      account.createdAt?.toISOString?.() || account.createdAt,
+      account.updatedAt?.toISOString?.() || account.updatedAt,
+    ]);
+    return csvResponse(res, 'koombo-user-emails.csv', headers, rows);
+  } catch (error) {
+    console.error('[connectors:admin-accounts-export]', error?.stack || error);
+    return res.status(500).json({ success: false, error: 'Unable to export user accounts.' });
+  }
+});
+
+router.get('/admin/accounts', requireAdminJwt, async (req, res) => {
+  try {
+    const page = Math.max(1, Number(req.query.page) || 1);
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 50));
+    const search = String(req.query.search || '').trim();
+    const filter = search ? {
+      $or: [
+        { fullName: { $regex: search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } },
+        { email: { $regex: search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } },
+        { username: { $regex: search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } },
+      ],
+    } : {};
+    const [accounts, total, active, sellerLinked, allAccounts] = await Promise.all([
+      ConnectorProfile.find(filter).select('fullName email username status authProvider referralCode createdAt updatedAt sellerId').sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+      ConnectorProfile.countDocuments(filter),
+      ConnectorProfile.countDocuments({ status: 'active' }),
+      ConnectorProfile.countDocuments({ sellerId: { $exists: true, $ne: null } }),
+      ConnectorProfile.countDocuments({}),
+    ]);
+    const items = accounts.map((account) => ({ ...account, id: String(account._id), role: account.sellerId ? 'seller' : 'user' }));
+    return res.json({ success: true, items, data: items, total, count: total, page, limit, pages: Math.ceil(total / limit), counts: { total: allAccounts, buyers: Math.max(0, allAccounts - sellerLinked), sellers: sellerLinked, active } });
+  } catch (error) {
+    console.error('[connectors:admin-accounts]', error?.stack || error);
+    return res.status(500).json({ success: false, error: 'Unable to load user accounts.' });
+  }
+});
+
+router.get('/admin/accounts/:id', requireAdminJwt, async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ success: false, error: 'A valid account ID is required.' });
+  try {
+    const account = await ConnectorProfile.findById(req.params.id).select('fullName email username status authProvider referralCode createdAt updatedAt sellerId').lean();
+    if (!account) return res.status(404).json({ success: false, error: 'User account not found.' });
+    const item = { ...account, id: String(account._id), role: account.sellerId ? 'seller' : 'user' };
+    return res.json({ success: true, account: item, data: item });
+  } catch (error) {
+    console.error('[connectors:admin-account-detail]', error?.stack || error);
+    return res.status(500).json({ success: false, error: 'Unable to load the user account.' });
+  }
+});
+
+router.post('/admin/accounts', requireAdminJwt, async (req, res) => {
+  const fullName = String(req.body?.fullName || '').trim();
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const username = String(req.body?.username || '').trim();
+  const password = String(req.body?.password || '');
+  if (fullName.length < 2 || fullName.length > 120) return res.status(400).json({ success: false, error: 'Name must be between 2 and 120 characters.' });
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) return res.status(400).json({ success: false, error: 'Enter a valid email address.' });
+  if (username && (username.length < 2 || username.length > 40 || !/^[a-zA-Z0-9._-]+$/.test(username))) return res.status(400).json({ success: false, error: 'Username must be 2–40 characters and use letters, numbers, dots, underscores or hyphens.' });
+  if (password.length < 8 || password.length > 128) return res.status(400).json({ success: false, error: 'Password must be between 8 and 128 characters.' });
+
+  try {
+    if (await ConnectorProfile.exists({ email: emailPattern(email) })) return res.status(409).json({ success: false, error: 'An account already exists for this email.' });
+    if (username && await ConnectorProfile.exists({ username })) return res.status(409).json({ success: false, error: 'That username is already in use.' });
+    const passwordHash = await bcrypt.hash(password, 12);
+    let account;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        account = await ConnectorProfile.create({
+          fullName,
+          email,
+          ...(username ? { username } : {}),
+          passwordHash,
+          referralCode: `KB-${Math.random().toString(36).slice(2, 8).toUpperCase()}`,
+          authProvider: 'local',
+          status: 'active',
+        });
+        break;
+      } catch (error) {
+        if (error?.code === 11000 && error?.keyPattern?.referralCode && attempt < 4) continue;
+        if (error?.code === 11000) return res.status(409).json({ success: false, error: 'An account with that email or username already exists.' });
+        throw error;
+      }
+    }
+    return res.status(201).json({
+      success: true,
+      account: {
+        _id: String(account._id), id: String(account._id), fullName: account.fullName,
+        email: account.email, username: account.username || '', status: account.status,
+        authProvider: account.authProvider, referralCode: account.referralCode,
+        createdAt: account.createdAt, role: 'user',
+      },
+      message: 'User account created successfully.',
+    });
+  } catch (error) {
+    console.error('[connectors:admin-account-create]', error?.stack || error);
+    return res.status(500).json({ success: false, error: 'Unable to create the user account.' });
+  }
+});
+
+router.delete('/admin/accounts/:id', requireAdminJwt, async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ success: false, error: 'A valid account ID is required.' });
+  try {
+    const result = await ConnectorProfile.deleteOne({ _id: req.params.id });
+    if (!result.deletedCount) return res.status(404).json({ success: false, error: 'User account not found.' });
+    return res.json({ success: true, message: 'User account permanently deleted.' });
+  } catch (error) {
+    console.error('[connectors:admin-account-delete]', error?.stack || error);
+    return res.status(500).json({ success: false, error: 'Unable to delete the user account.' });
+  }
+});
+
 router.get('/admin/ledger', requireAdmin, async (req, res) => {
   try {
     const { connectorId } = req.query;
@@ -497,24 +641,16 @@ async function getReferralAnalytics(connector, range) {
   ] };
   const referrals = await Seller.find(referralFilter).sort({ createdAt: -1 }).limit(10)
     .select('fullName businessName status createdAt').lean();
-  const rangeDays = ({ '7d': 7, '30d': 30, '90d': 90, '365d': 365 })[range] || 7;
+  const rangeDays = ({ '7d': 7, '30d': 30, '90d': 90 })[range] || 7;
   const startDate = new Date();
   startDate.setDate(startDate.getDate() - rangeDays + 1);
   startDate.setHours(0, 0, 0, 0);
-  const [rangeReferrals, rangeCommissions, totalReferrals, referralsInRange] = await Promise.all([
+  const [rangeReferrals, totalReferrals, referralsInRange] = await Promise.all([
     Seller.aggregate([
       { $match: { ...referralFilter, createdAt: { $gte: startDate } } },
       { $group: {
         _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } },
         count: { $sum: 1 },
-      } },
-      { $sort: { _id: 1 } },
-    ]),
-    CommissionLedger.aggregate([
-      { $match: { connectorId: connector._id, transactionType: { $regex: '^commission_' }, createdAt: { $gte: startDate } } },
-      { $group: {
-        _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } },
-        amount: { $sum: { $cond: [{ $gt: ['$amount', 0] }, '$amount', 0] } },
       } },
       { $sort: { _id: 1 } },
     ]),
@@ -527,7 +663,6 @@ async function getReferralAnalytics(connector, range) {
     referralsInRange,
     rangeDays,
     referralsByDate: rangeReferrals.map(({ _id, count }) => ({ date: _id, count })),
-    earningsByDate: rangeCommissions.map(({ _id, amount }) => ({ date: _id, amount: Number(amount || 0) })),
     recentActivity: referrals.map((seller) => ({
       id: seller._id,
       type: 'seller_signup',
@@ -704,49 +839,5 @@ router.post('/', (req, res, next) => {
 function generateReferralCode() {
   return 'KB-' + Math.random().toString(36).slice(2, 9).toUpperCase();
 }
-
-router.get('/:id/push/vapid-public-key', async (req, res) => {
-  try {
-    if (!authorizeConnector(req, res)) return;
-    return res.json({ success: true, publicKey: process.env.VAPID_PUBLIC_KEY || '', configured: Boolean(process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) });
-  } catch (err) {
-    return res.status(500).json({ success: false, error: 'Unable to load push configuration' });
-  }
-});
-
-router.post('/:id/push/subscription', async (req, res) => {
-  try {
-    if (!authorizeConnector(req, res)) return;
-    const ConnectorPushSubscription = require('../models/ConnectorPushSubscription');
-    const subscription = req.body?.subscription || req.body;
-    const endpoint = String(subscription?.endpoint || '').trim();
-    const p256dh = String(subscription?.keys?.p256dh || '').trim();
-    const auth = String(subscription?.keys?.auth || '').trim();
-    if (!endpoint || !p256dh || !auth) return res.status(400).json({ success: false, error: 'Valid push subscription is required' });
-
-    await ConnectorPushSubscription.findOneAndUpdate(
-      { connectorId: req.params.id, endpoint },
-      { $set: { connectorId: req.params.id, endpoint, keys: { p256dh, auth }, expirationTime: subscription.expirationTime ? new Date(subscription.expirationTime) : null, userAgent: String(req.header('user-agent') || '').slice(0, 300), updatedAt: new Date() }, $setOnInsert: { createdAt: new Date() } },
-      { upsert: true, new: true, setDefaultsOnInsert: true }
-    );
-    return res.status(201).json({ success: true });
-  } catch (err) {
-    console.error('[connector-push:subscribe]', err?.stack || err);
-    return res.status(500).json({ success: false, error: 'Unable to save push subscription' });
-  }
-});
-
-router.delete('/:id/push/subscription', async (req, res) => {
-  try {
-    if (!authorizeConnector(req, res)) return;
-    const ConnectorPushSubscription = require('../models/ConnectorPushSubscription');
-    const endpoint = String(req.body?.endpoint || '').trim();
-    const filter = endpoint ? { connectorId: req.params.id, endpoint } : { connectorId: req.params.id };
-    await ConnectorPushSubscription.deleteMany(filter);
-    return res.json({ success: true });
-  } catch (err) {
-    return res.status(500).json({ success: false, error: 'Unable to remove push subscription' });
-  }
-});
 
 module.exports = router;

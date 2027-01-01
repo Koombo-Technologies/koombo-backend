@@ -55,6 +55,7 @@ function requireAdminOrSellerOwner(req, res, next) {
     // and carry role:'seller'; listing ownership is checked in the handler.
     if (claims.role === 'seller' && claims.id) {
       req.sellerId = String(claims.id);
+      req.sellerEmail = String(claims.email || '').trim().toLowerCase();
       return next();
     }
     throw new Error('Not authorized');

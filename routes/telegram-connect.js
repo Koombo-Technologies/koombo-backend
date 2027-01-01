@@ -70,7 +70,7 @@ async function resolveSeller(req) {
   const email = String(body.email || '').trim().toLowerCase().slice(0, 254);
 
   if (!hasSellerAuthorization(req)) {
-    const error = new Error('Seller sign-in is required to connect Telegram.');
+    const error = new Error('Please sign in to connect Telegram.');
     error.status = 401;
     throw error;
   }

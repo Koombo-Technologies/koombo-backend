@@ -6,11 +6,12 @@ function buildListingQuery({ status, sellerId, category, userType, search } = {}
   if (category && category !== 'all') query.category = category;
   if (userType && userType !== 'all') query.userType = userType;
 
-  if (search) {
+  if (search && String(search).trim()) {
+    const escapedSearch = String(search).trim().slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     query.$or = [
-      { title: { $regex: search, $options: 'i' } },
-      { sellerName: { $regex: search, $options: 'i' } },
-      { sellerEmail: { $regex: search, $options: 'i' } },
+      { title: { $regex: escapedSearch, $options: 'i' } },
+      { sellerName: { $regex: escapedSearch, $options: 'i' } },
+      { sellerEmail: { $regex: escapedSearch, $options: 'i' } },
     ];
   }
 

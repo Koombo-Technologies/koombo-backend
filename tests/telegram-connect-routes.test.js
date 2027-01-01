@@ -13,6 +13,8 @@ const assert = require('node:assert/strict');
 const express = require('express');
 const jwt = require('jsonwebtoken');
 
+process.env.JWT_SECRET = 'telegram-connect-route-test-secret-with-enough-entropy';
+
 const Seller = require('../models/Seller');
 const TelegramConnectState = require('../models/TelegramConnectState');
 

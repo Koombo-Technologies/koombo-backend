@@ -4,7 +4,6 @@ const { Resend } = require('resend');
 const {
   buildTemplateVariables,
   getTemplateId,
-  getDashboardUrl,
   normalizeAccountType,
 } = require('./emailTemplates');
 
@@ -22,8 +21,6 @@ function isValidEmail(email) {
 }
 
 function getFromAddress() {
-  const preferred = String(process.env.RESEND_FROM || '').trim();
-  if (preferred) return preferred;
   const configured = String(process.env.RESEND_FROM_EMAIL || '').trim();
   if (!configured || /<[^>]+>/.test(configured)) return configured;
   const name = String(process.env.RESEND_FROM_NAME || 'Koombo').trim() || 'Koombo';
@@ -53,14 +50,12 @@ async function sendTemplateEmail({
     logEmailOutcome(event, normalizedType, 'skipped', 'TemplateNotConfigured');
     return { sent: false, skipped: true, reason: `Missing ${require('./emailTemplates').getTemplateEnvironmentName(event, normalizedType) || 'email template configuration'}` };
   }
-  if (!getFromAddress()) {
+  if (!String(process.env.RESEND_FROM_EMAIL || '').trim()) {
     logEmailOutcome(event, normalizedType, 'skipped', 'SenderNotConfigured');
-    return { sent: false, skipped: true, reason: 'Missing RESEND_FROM' };
+    return { sent: false, skipped: true, reason: 'Missing RESEND_FROM_EMAIL' };
   }
 
-  const templateVariables = normalizedType === 'seller' && event === 'welcome'
-    ? buildSellerWelcomeTemplateVariables(user)
-    : buildTemplateVariables(normalizedType, user, variables);
+  const templateVariables = buildTemplateVariables(normalizedType, user, variables);
   try {
     const resend = client || getResendClient();
     const payload = {
@@ -101,10 +96,29 @@ async function sendBonanzaWelcomeEmail(record, client) {
   return result.sent ? result.id || '' : Promise.reject(new Error(result.reason || 'Bonanza email was not sent'));
 }
 
+async function sendSellerWelcomeFallback(seller, client, idempotencyKey) {
+  const name = String(seller?.fullName || 'there').trim() || 'there';
+  const businessName = String(seller?.businessName || 'your business').trim() || 'your business';
+  const dashboardUrl = require('./emailTemplates').getDashboardUrl('seller', process.env, seller);
+  const safeName = escapeHtml(name);
+  const safeBusinessName = escapeHtml(businessName);
+  const safeDashboardUrl = escapeHtml(dashboardUrl);
+  return sendRawEmail({
+    to: seller?.email,
+    subject: 'Welcome to Koombo Seller',
+    text: `Hi ${name}, welcome to Koombo Seller. Your shop ${businessName} is set up. Visit your seller dashboard: ${dashboardUrl}`,
+    html: `<div style="font-family:Arial,sans-serif;max-width:600px;margin:auto;padding:32px;color:#24133f"><h1 style="color:#5420a8">Welcome to Koombo Seller</h1><p>Hi ${safeName},</p><p>Your shop <strong>${safeBusinessName}</strong> is set up. You can manage your listings and customer messages from your seller dashboard.</p><p><a href="${safeDashboardUrl}" style="display:inline-block;background:#5420a8;color:#fff;padding:12px 20px;border-radius:8px;text-decoration:none">Open seller dashboard</a></p><p>Thanks for joining Koombo.</p></div>`,
+    event: 'welcome',
+    accountType: 'seller',
+    idempotencyKey,
+    client,
+  });
+}
+
 async function sendRawEmail({ to, subject, html, text, event, accountType = 'general', idempotencyKey, client }) {
   const normalizedEmail = String(to || '').trim().toLowerCase();
   if (!isValidEmail(normalizedEmail)) throw new Error('Recipient email is missing or invalid');
-  if (!getFromAddress()) throw new Error('Missing RESEND_FROM');
+  if (!String(process.env.RESEND_FROM_EMAIL || '').trim()) throw new Error('Missing RESEND_FROM_EMAIL');
   try {
     const resend = client || getResendClient();
     const payload = {
@@ -129,12 +143,11 @@ async function sendRawEmail({ to, subject, html, text, event, accountType = 'gen
 }
 
 function buildSellerWelcomeTemplateVariables(seller) {
-  const fullName = String(seller?.fullName || seller?.name || '').trim();
-  const firstName = fullName.split(/\s+/).filter(Boolean)[0] || 'there';
-  return {
-    firstName,
-    DASHBOARD_URL: getDashboardUrl('seller', process.env, seller),
-  };
+  const payload = buildTemplateVariables('seller', seller);
+  payload.PHONE = String(seller?.phone || '');
+  payload.LOCATION = String(seller?.location || '');
+  payload.BRAND_NAME = 'Koombo';
+  return payload;
 }
 
 function buildGeneralWelcomeTemplateVariables(user) {
@@ -142,6 +155,9 @@ function buildGeneralWelcomeTemplateVariables(user) {
 }
 
 async function sendSellerWelcomeEmail(seller, options = {}) {
+  if (!getTemplateId('welcome', 'seller')) {
+    return sendSellerWelcomeFallback(seller, options.client, options.idempotencyKey);
+  }
   return sendTemplateEmail({ ...options, accountType: 'seller', event: 'welcome', to: seller?.email, user: seller });
 }
 
@@ -196,6 +212,7 @@ module.exports = {
   buildSellerWelcomeTemplateVariables,
   buildGeneralWelcomeTemplateVariables,
   sendSellerWelcomeEmail,
+  sendSellerWelcomeFallback,
   sendGeneralWelcomeEmail,
   sendConnectorWelcomeEmail,
   sendVerificationEmail,

@@ -5,10 +5,11 @@ const { requireAdmin } = require('./hero');
 const { sendBonanzaWelcomeEmail } = require('../services/emailService');
 
 const router = express.Router();
-const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/unimart';
+const MONGODB_URI = process.env.MONGODB_URI || (process.env.NODE_ENV === 'production' ? '' : 'mongodb://localhost:27017/unimart');
 
 async function ensureDbConnected() {
   if (mongoose.connection.readyState === 1) return true;
+  if (!MONGODB_URI) throw new Error('MONGODB_URI must be configured for production.');
   await mongoose.connect(MONGODB_URI, { serverSelectionTimeoutMS: 10000 });
   return true;
 }

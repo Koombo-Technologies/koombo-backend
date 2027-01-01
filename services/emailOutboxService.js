@@ -3,7 +3,7 @@
 const mongoose = require('mongoose');
 const EmailOutbox = require('../models/EmailOutbox');
 const { normalizeAccountType } = require('./emailTemplates');
-const { sendTemplateEmail } = require('./emailService');
+const { sendTemplateEmail, sendSellerWelcomeEmail } = require('./emailService');
 
 let workerTimer;
 let processing = false;
@@ -57,13 +57,16 @@ async function processNextEmail() {
     ).lean();
     if (!job) return false;
 
-    const result = await sendTemplateEmail({
-      accountType: job.accountType,
-      event: job.event,
-      to: job.recipient,
-      user: { ...job.variables, email: job.recipient, _id: job.userId },
-      idempotencyKey: job.idempotencyKey,
-    });
+    const user = { ...job.variables, email: job.recipient, _id: job.userId };
+    const result = job.event === 'welcome' && job.accountType === 'seller'
+      ? await sendSellerWelcomeEmail(user, { idempotencyKey: job.idempotencyKey })
+      : await sendTemplateEmail({
+        accountType: job.accountType,
+        event: job.event,
+        to: job.recipient,
+        user,
+        idempotencyKey: job.idempotencyKey,
+      });
 
     if (result.sent) {
       await EmailOutbox.updateOne({ _id: job._id }, { $set: { status: 'sent', sentAt: new Date(), messageId: result.id || '', lastErrorType: '' } });

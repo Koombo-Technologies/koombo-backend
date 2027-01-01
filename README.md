@@ -2,6 +2,16 @@
 
 Existing Express and MongoDB backend for Koombo seller listings and Telegram operations.
 
+## Seller push notifications (Firebase Cloud Messaging)
+
+The seller PWA stores authenticated FCM tokens in MongoDB and sends them through Firebase Admin. In Firebase Console, enable Cloud Messaging and create a service-account key for project `koombo-3ae09`. Keep the downloaded private key out of source control and set the complete service-account JSON as the backend-only `FIREBASE_SERVICE_ACCOUNT_JSON` secret; set `FIREBASE_PROJECT_ID=koombo-3ae09` as well. The seller app needs the Web Push certificate key from Firebase Console in `NEXT_PUBLIC_FIREBASE_VAPID_KEY` (the local seller environment already has this setting). Restart both apps after changing environment settings. The existing VAPID/Web Push path remains the fallback when Admin credentials are unavailable.
+
+Run the seller app on `localhost` for browser permission/token checks, sign in as a seller, and enable notifications under App & notifications. FCM tokens are associated with the seller's authenticated ID and removed when they become invalid. Buyer-message notifications use the existing conversation/message flow. This backend currently has no verified buyer-order or payment event source, so it deliberately does not report listing status changes or connector withdrawals as buyer orders/payments.
+
+## Seller signup email (Resend)
+
+Google seller signup uses the email from the verified Google identity token and enqueues one idempotent welcome email to that address. Set backend-only `RESEND_API_KEY` and `RESEND_FROM_EMAIL` to a sender address on a domain verified in Resend; `RESEND_FROM_NAME` is optional. Seller welcome mail uses `RESEND_SELLER_WELCOME_TEMPLATE_ID` if configured, otherwise the backend sends its built-in HTML welcome message. Resend cannot deliver until its API key is valid and the sender domain/address is verified. No Resend secret belongs in the seller frontend environment.
+
 ## Commission ledger and mobile money withdrawals
 
 The codebase did not previously contain a proper immutable commission ledger. The connector earnings path used a single `earningsBalance` value on the connector profile, which was not auditable or transaction-safe. That model has now been supplemented with a ledger-backed payout flow that records each financial movement as a discrete transaction and keeps balance calculations tied to verified ledger entries.

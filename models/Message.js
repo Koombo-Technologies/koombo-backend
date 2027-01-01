@@ -8,11 +8,16 @@ const messageSchema = new mongoose.Schema({
   attachments: [{ type: String }],
   channel: { type: String, enum: ['koombo', 'telegram', 'whatsapp'], default: 'koombo' },
   externalId: { type: String, index: true, sparse: true },
+  clientMutationId: { type: String, trim: true, maxlength: 100 },
   createdAt: { type: Date, default: Date.now },
   deliveredAt: { type: Date, default: null },
   readAt: { type: Date, default: null }
 }, { collection: 'messages', timestamps: true });
 
 messageSchema.index({ conversationId: 1, createdAt: -1 });
+messageSchema.index(
+  { senderId: 1, clientMutationId: 1 },
+  { unique: true, partialFilterExpression: { clientMutationId: { $type: 'string' } } },
+);
 
 module.exports = mongoose.models.Message || mongoose.model('Message', messageSchema);

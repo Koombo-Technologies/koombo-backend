@@ -7,13 +7,13 @@ const {
   getDashboardUrl,
   getTemplateId,
 } = require('../services/emailTemplates');
-const { sendBonanzaWelcomeEmail, sendTemplateEmail } = require('../services/emailService');
+const { sendBonanzaWelcomeEmail, sendSellerWelcomeEmail, sendTemplateEmail } = require('../services/emailService');
 
 const ENV_KEYS = [
-  'RESEND_API_KEY', 'RESEND_FROM', 'RESEND_FROM_EMAIL', 'RESEND_FROM_NAME', 'RESEND_WELCOME_TEMPLATE_ID',
+  'RESEND_API_KEY', 'RESEND_FROM_EMAIL', 'RESEND_FROM_NAME', 'RESEND_WELCOME_TEMPLATE_ID',
   'RESEND_GENERAL_WELCOME_TEMPLATE_ID', 'RESEND_SELLER_WELCOME_TEMPLATE_ID',
   'RESEND_CONNECTOR_WELCOME_TEMPLATE_ID', 'GENERAL_DASHBOARD_URL',
-  'KOOMBO_SELLER_DASHBOARD_URL', 'SELLER_DASHBOARD_URL', 'SELLER_APP_URL', 'CONNECTOR_DASHBOARD_URL',
+  'SELLER_DASHBOARD_URL', 'CONNECTOR_DASHBOARD_URL',
 ];
 
 async function withEnv(values, callback) {
@@ -34,8 +34,7 @@ test('welcome templates and dashboard URLs are isolated per trusted account type
     RESEND_SELLER_WELCOME_TEMPLATE_ID: 'seller-id',
     RESEND_CONNECTOR_WELCOME_TEMPLATE_ID: 'connector-id',
     GENERAL_DASHBOARD_URL: 'https://koomboapp.com',
-    KOOMBO_SELLER_DASHBOARD_URL: 'https://seller.example/dashboard',
-    SELLER_DASHBOARD_URL: 'https://legacy-seller.example/dashboard',
+    SELLER_DASHBOARD_URL: 'https://seller.example/dashboard',
     CONNECTOR_DASHBOARD_URL: 'https://connector.example/dashboard',
   }, () => {
     assert.equal(getTemplateId('welcome', 'general'), 'general-id');
@@ -53,9 +52,10 @@ test('welcome templates and dashboard URLs are isolated per trusted account type
 test('template delivery uses the selected Resend dashboard template and variables', async () => {
   await withEnv({
     RESEND_API_KEY: 're_test_only',
-    RESEND_FROM: 'Koombo Test <test@example.com>',
+    RESEND_FROM_EMAIL: 'test@example.com',
+    RESEND_FROM_NAME: 'Koombo Test',
     RESEND_SELLER_WELCOME_TEMPLATE_ID: 'seller-template-test',
-    KOOMBO_SELLER_DASHBOARD_URL: 'https://seller.example/dashboard',
+    SELLER_DASHBOARD_URL: 'https://seller.example/dashboard',
   }, async () => {
     let message;
     let requestOptions;
@@ -69,12 +69,34 @@ test('template delivery uses the selected Resend dashboard template and variable
     assert.equal(message.template.id, 'seller-template-test');
     assert.equal(message.to[0], 'seller@example.com');
     assert.equal(message.from, 'Koombo Test <test@example.com>');
-    assert.deepEqual(message.template.variables, {
-      firstName: 'A',
-      DASHBOARD_URL: 'https://seller.example/dashboard',
-    });
+    assert.equal(message.template.variables.ACCOUNT_TYPE, 'seller');
+    assert.equal(message.template.variables.DASHBOARD_URL, 'https://seller.example/dashboard');
     assert.deepEqual(requestOptions, { idempotencyKey: 'welcome-seller-record-1' });
     assert.equal(message.headers, undefined);
+  });
+});
+
+test('seller welcome email falls back to Resend HTML and targets the verified Google signup email', async () => {
+  await withEnv({
+    RESEND_API_KEY: 're_test_only',
+    RESEND_FROM_EMAIL: 'verified@example.com',
+    SELLER_DASHBOARD_URL: 'https://seller.example/dashboard',
+  }, async () => {
+    let payload;
+    const result = await sendSellerWelcomeEmail({
+      _id: 'seller-google-1',
+      fullName: 'Ama Seller',
+      businessName: 'Ama Shop',
+      email: 'ama.seller@gmail.com',
+    }, {
+      idempotencyKey: 'koombo-welcome-seller-seller-google-1',
+      client: { emails: { send: async (message) => { payload = message; return { data: { id: 'seller-welcome-test' } }; } } },
+    });
+    assert.equal(result.sent, true);
+    assert.deepEqual(payload.to, ['ama.seller@gmail.com']);
+    assert.equal(payload.subject, 'Welcome to Koombo Seller');
+    assert.match(payload.html, /Ama Shop/);
+    assert.match(payload.html, /https:\/\/seller\.example\/dashboard\/seller-google-1/);
   });
 });
 
@@ -96,7 +118,7 @@ test('main-site general registration uses the general template, including the le
   });
 });
 
-test('welcome events select their dedicated template IDs and seller-specific variables', async () => {
+test('general and connector welcome events select only their dedicated template IDs', async () => {
   await withEnv({
     RESEND_API_KEY: 're_test_only', RESEND_FROM_EMAIL: 'test@example.com',
     RESEND_GENERAL_WELCOME_TEMPLATE_ID: 'general-template-test',
@@ -112,11 +134,7 @@ test('welcome events select their dedicated template IDs and seller-specific var
       });
       assert.equal(result.sent, true);
       assert.equal(payload.template.id, `${accountType}-template-test`);
-      if (accountType === 'seller') {
-        assert.deepEqual(payload.template.variables, { firstName: 'Test', DASHBOARD_URL: '' });
-      } else {
-        assert.equal(payload.template.variables.ACCOUNT_TYPE, accountType);
-      }
+      assert.equal(payload.template.variables.ACCOUNT_TYPE, accountType);
     }
   });
 });
