@@ -99,7 +99,9 @@ async function sendBonanzaWelcomeEmail(record, client) {
 async function sendSellerWelcomeFallback(seller, client, idempotencyKey) {
   const name = String(seller?.fullName || 'there').trim() || 'there';
   const businessName = String(seller?.businessName || 'your business').trim() || 'your business';
-  const dashboardUrl = require('./emailTemplates').getDashboardUrl('seller', process.env, seller);
+  const sellerId = String(seller?._id || seller?.id || '').trim();
+  const baseDashboardUrl = require('./emailTemplates').getDashboardUrl('seller', process.env, seller);
+  const dashboardUrl = sellerId && baseDashboardUrl ? `${baseDashboardUrl.replace(/\/+$/, '')}/${encodeURIComponent(sellerId)}` : baseDashboardUrl;
   const safeName = escapeHtml(name);
   const safeBusinessName = escapeHtml(businessName);
   const safeDashboardUrl = escapeHtml(dashboardUrl);
@@ -143,11 +145,11 @@ async function sendRawEmail({ to, subject, html, text, event, accountType = 'gen
 }
 
 function buildSellerWelcomeTemplateVariables(seller) {
-  const payload = buildTemplateVariables('seller', seller);
-  payload.PHONE = String(seller?.phone || '');
-  payload.LOCATION = String(seller?.location || '');
-  payload.BRAND_NAME = 'Koombo';
-  return payload;
+  const fullName = String(seller?.fullName || seller?.name || '').trim();
+  return {
+    DASHBOARD_URL: String(process.env.KOOMBO_SELLER_DASHBOARD_URL || process.env.SELLER_DASHBOARD_URL || process.env.SELLER_APP_URL || '').trim(),
+    firstName: String(fullName.split(/\s+/)[0] || 'there'),
+  };
 }
 
 function buildGeneralWelcomeTemplateVariables(user) {

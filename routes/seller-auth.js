@@ -17,13 +17,9 @@ const { buildSellerStoreUrl } = require('../services/sellerStoreService');
 const { enqueueWelcomeEmail } = require('../services/emailRouter');
 const { verifyGoogleCredential } = require('../services/googleAuthService');
 const { requireAdmin } = require('./hero');
+const { JWT_SECRET } = require('../lib/authSecrets');
 
 const router = express.Router();
-const configuredJwtSecret = String(process.env.JWT_SECRET || '').trim();
-if (process.env.NODE_ENV === 'production' && configuredJwtSecret.length < 32) {
-  throw new Error('Production JWT_SECRET must be configured with at least 32 characters.');
-}
-const JWT_SECRET = configuredJwtSecret || 'dev-secret';
 const TOKEN_EXPIRES_IN = '30d';
 const MONGODB_URI = process.env.MONGODB_URI || (process.env.NODE_ENV === 'production' ? '' : 'mongodb://localhost:27017/unimart');
 const profileImageUpload = multer({

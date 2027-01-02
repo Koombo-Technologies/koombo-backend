@@ -27,6 +27,8 @@ const { isPortConflictError } = require('./lib/portErrors');
 
 dotenv.config();
 
+const { JWT_SECRET, CONNECTOR_JWT_SECRET, ADMIN_JWT_SECRET } = require('./lib/authSecrets');
+
 const pushNotificationService = require('./services/pushNotificationService');
 
 const app = express();
@@ -51,8 +53,7 @@ if (trustProxyHops === undefined) {
 
 // ── Zapier webhook ────────────────────────────────────────────────────────────
 
-const ZAPIER_WEBHOOK_URL =
-  'https://hooks.zapier.com/hooks/catch/26725705/ux4gb6x/';
+const ZAPIER_WEBHOOK_URL = String(process.env.ZAPIER_WEBHOOK_URL || '').trim();
 
 // ── CORS ──────────────────────────────────────────────────────────────────────
 
@@ -81,13 +82,10 @@ const allowedOrigins = [
   'http://localhost:3001',
   'http://localhost:3002',
 
-  'https://unimart-listing.vercel.app',
-  'https://unimart-admin-ecru.vercel.app',
+  'https://koombo-seller-unkm.vercel.app',
   'https://koomboapp.com',
   'https://www.koomboapp.com',
 
-  'https://unimart-backend-f4ss.onrender.com',
-  'https://unimart-backend-2.onrender.com',
 ];
 
 const uniqueAllowedOrigins = [
@@ -411,13 +409,9 @@ try {
 } catch (e) {
   console.warn('Auth compatibility routes not mounted:', e && e.message);
 }
-try {
-  const sellerAuthRoutes = require('./routes/seller-auth');
-  app.use('/api/sellers/auth', sellerAuthRoutes);
-  app.use('/api/sellers', sellerAuthRoutes);
-} catch (e) {
-  console.warn('Seller auth routes not mounted:', e && e.message);
-}
+const sellerAuthRoutes = require('./routes/seller-auth');
+app.use('/api/sellers/auth', sellerAuthRoutes);
+app.use('/api/sellers', sellerAuthRoutes);
 try {
   app.use('/api/media', require('./routes/media'));
 } catch (e) {
@@ -448,11 +442,6 @@ try {
   app.use('/api/hero', require('./routes/hero'));
 } catch (e) {
   console.warn('Hero content route not mounted:', e && e.message);
-}
-try {
-  app.use('/api/bonanza', require('./routes/bonanza'));
-} catch (e) {
-  console.warn('Bonanza waitlist route not mounted:', e && e.message);
 }
 try {
   app.use('/api/bonanza', require('./routes/bonanza'));
@@ -1760,6 +1749,7 @@ async function sendWebhookNotification(
   sellerData
 ) {
   try {
+    if (!ZAPIER_WEBHOOK_URL) return true;
     const payload = {
       seller_name:
         sellerData.sellerName,
@@ -2000,7 +1990,7 @@ app.post(
         const connectorToken = String(req.get('authorization') || '').replace(/^Bearer\s+/i, '');
         let connectorClaims;
         try {
-          connectorClaims = require('jsonwebtoken').verify(connectorToken, process.env.CONNECTOR_JWT_SECRET || process.env.JWT_SECRET || 'dev-connector-secret');
+          connectorClaims = require('jsonwebtoken').verify(connectorToken, CONNECTOR_JWT_SECRET);
         } catch (_error) {
           return res.status(401).json({ success: false, error: 'Sign in to the connector account before linking it to a seller profile.' });
         }
@@ -2020,14 +2010,14 @@ app.post(
           await existingSeller.save();
           linkedConnector.sellerId = existingSeller._id;
           await linkedConnector.save();
-          const sellerToken = require('jsonwebtoken').sign({ id: existingSeller._id, email: existingSeller.email, role: 'seller' }, process.env.JWT_SECRET || 'dev-secret', { expiresIn: '30d' });
+          const sellerToken = jwt.sign({ id: existingSeller._id, email: existingSeller.email, role: 'seller' }, JWT_SECRET, { expiresIn: '30d' });
           return res.json({
             success: true,
             sellerId: existingSeller._id.toString(),
             connectorId: linkedConnector._id.toString(),
             token: sellerToken,
             sellerToken,
-            connectorToken: require('jsonwebtoken').sign({ id: linkedConnector._id, email: linkedConnector.email }, process.env.CONNECTOR_JWT_SECRET || process.env.JWT_SECRET || 'dev-connector-secret', { expiresIn: '30d' }),
+            connectorToken: jwt.sign({ id: linkedConnector._id, email: linkedConnector.email }, CONNECTOR_JWT_SECRET, { expiresIn: '30d' }),
             seller: { id: String(existingSeller._id), _id: String(existingSeller._id), fullName: existingSeller.fullName, businessName: existingSeller.businessName || '', email: existingSeller.email, status: existingSeller.status || 'pending', storeUrl: existingSeller.storeUrl || '' },
           });
         }
@@ -2134,7 +2124,7 @@ app.post(
         },
       };
 
-      const sellerToken = require('jsonwebtoken').sign({ id: seller._id, email: seller.email, role: 'seller' }, process.env.JWT_SECRET || 'dev-secret', { expiresIn: '30d' });
+      const sellerToken = jwt.sign({ id: seller._id, email: seller.email, role: 'seller' }, JWT_SECRET, { expiresIn: '30d' });
       const responsePayload = {
         success: true,
         user: authProfile,
@@ -2143,7 +2133,7 @@ app.post(
           seller._id.toString(),
         token: sellerToken,
         sellerToken,
-        ...((linkedConnector || signupConnector) ? { connectorToken: require('jsonwebtoken').sign({ id: (linkedConnector || signupConnector)._id, email: (linkedConnector || signupConnector).email }, process.env.CONNECTOR_JWT_SECRET || process.env.JWT_SECRET || 'dev-connector-secret', { expiresIn: '30d' }) } : {}),
+        ...((linkedConnector || signupConnector) ? { connectorToken: jwt.sign({ id: (linkedConnector || signupConnector)._id, email: (linkedConnector || signupConnector).email }, CONNECTOR_JWT_SECRET, { expiresIn: '30d' }) } : {}),
         ...((linkedConnector || signupConnector) ? { connectorId: String((linkedConnector || signupConnector)._id), referralCode: (linkedConnector || signupConnector).referralCode } : {}),
         storeUrl: seller.storeUrl || buildSellerStoreUrl(seller, FRONTEND_URL).toString(),
         sellerType,
@@ -5853,7 +5843,7 @@ async function startServer() {
       let authenticatedSeller = false;
       if (sellerToken) {
         try {
-          const claims = jwt.verify(sellerToken, process.env.JWT_SECRET || 'dev-secret');
+          const claims = jwt.verify(sellerToken, JWT_SECRET);
           if (claims.role === 'seller' && claims.id) {
             socket.data.sellerId = String(claims.id);
             authenticatedSeller = true;
@@ -5865,14 +5855,11 @@ async function startServer() {
           // invalid seller token simply receives no private notification room.
         }
         try {
-          const adminSecret = process.env.ADMIN_JWT_SECRET || process.env.JWT_SECRET || process.env.BACKEND_SECRET;
-          if (adminSecret) {
-            const claims = jwt.verify(sellerToken, adminSecret);
-            if (claims.admin) {
-              socket.data.admin = true;
-              socket.join('admin:seller-verification');
-              socket.join('admin:listings');
-            }
+          const claims = jwt.verify(sellerToken, ADMIN_JWT_SECRET);
+          if (claims.admin) {
+            socket.data.admin = true;
+            socket.join('admin:seller-verification');
+            socket.join('admin:listings');
           }
         } catch {
           // Invalid or non-admin tokens do not enter admin event rooms.

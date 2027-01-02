@@ -8,17 +8,17 @@ const ConnectorProfile = require('../models/ConnectorProfile');
 const Seller = require('../models/Seller');
 const { buildSellerStoreUrl } = require('../services/sellerStoreService');
 const { enqueueWelcomeEmail } = require('../services/emailRouter');
+const { JWT_SECRET, CONNECTOR_JWT_SECRET } = require('../lib/authSecrets');
 
-const JWT_SECRET = process.env.CONNECTOR_JWT_SECRET || process.env.JWT_SECRET || 'dev-connector-secret';
 const TOKEN_EXPIRES_IN = '30d';
-const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/unimart';
+const MONGODB_URI = process.env.MONGODB_URI || (process.env.NODE_ENV === 'production' ? '' : 'mongodb://localhost:27017/unimart');
 
 function emailPattern(email) {
   return { $regex: `^${String(email).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' };
 }
 
 function generateToken(connector) {
-  return jwt.sign({ id: connector._id, email: connector.email }, JWT_SECRET, { expiresIn: TOKEN_EXPIRES_IN });
+  return jwt.sign({ id: connector._id, email: connector.email }, CONNECTOR_JWT_SECRET, { expiresIn: TOKEN_EXPIRES_IN });
 }
 
 function buildPublicUser(connector, seller = null) {
@@ -48,6 +48,10 @@ function buildPublicUser(connector, seller = null) {
 
 async function ensureDbConnected() {
   if (mongoose.connection && mongoose.connection.readyState === 1) return true;
+  if (!MONGODB_URI) {
+    console.error('[connectors-auth] MONGODB_URI is not configured in production.');
+    return false;
+  }
   try {
     await mongoose.connect(MONGODB_URI, { serverSelectionTimeoutMS: 10000 });
     return true;
@@ -242,7 +246,7 @@ router.post(['/signup', '/register'], async (req, res) => {
     const user = buildPublicUser(connector, seller);
 
     const sellerToken = seller
-      ? jwt.sign({ id: seller._id, email: seller.email, role: 'seller' }, process.env.JWT_SECRET || 'dev-secret', { expiresIn: TOKEN_EXPIRES_IN })
+      ? jwt.sign({ id: seller._id, email: seller.email, role: 'seller' }, JWT_SECRET, { expiresIn: TOKEN_EXPIRES_IN })
       : undefined;
     return res.status(201).json({ success: true, user, profile: user, connector: { _id: connector._id, fullName: connector.fullName, referralCode: connector.referralCode, email: connector.email }, ...(seller ? { sellerId: seller._id.toString(), storeUrl: seller.storeUrl, sellerToken } : {}), token });
   } catch (err) {
@@ -293,7 +297,7 @@ router.get('/me', async (req, res) => {
     const dbOk3 = await ensureDbConnected();
     if (!dbOk3) return res.status(500).json({ success: false, error: 'Database unavailable' });
     let decoded;
-    try { decoded = jwt.verify(auth, JWT_SECRET); } catch (e) { return res.status(401).json({ success: false, error: 'Invalid token' }); }
+    try { decoded = jwt.verify(auth, CONNECTOR_JWT_SECRET); } catch (e) { return res.status(401).json({ success: false, error: 'Invalid token' }); }
     const connector = await ConnectorProfile.findById(decoded.id).lean();
     if (!connector) return res.status(404).json({ success: false, error: 'Not found' });
     const seller = await Seller.findOne({

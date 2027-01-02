@@ -1,7 +1,7 @@
 {
-  "name": "unimart-backend",
+  "name": "koombo-backend",
   "version": "1.0.0",
-  "description": "UniMart Backend API",
+  "description": "Koombo Backend API",
   "main": "server.js",
   "scripts": {
     "dev": "NODE_ENV=development TELEGRAM_LINK_DEV_EMAIL_CODE=true nodemon server.js",

@@ -46,7 +46,8 @@ function getTemplateId(event, accountType = 'general', env = process.env) {
 function getDashboardUrl(accountType, env = process.env, user = {}) {
   switch (normalizeAccountType(accountType)) {
     case 'seller': {
-      return String(env.KOOMBO_SELLER_DASHBOARD_URL || env.SELLER_DASHBOARD_URL || env.SELLER_APP_URL || '').trim();
+      const configured = String(env.SELLER_DASHBOARD_URL || env.SELLER_APP_URL || (env.NODE_ENV === 'production' ? '' : 'http://localhost:3002/seller/dashboard')).trim();
+      return configured;
     }
     case 'connector':
       return String(env.CONNECTOR_DASHBOARD_URL || env.CONNECTOR_APP_URL || (env.NODE_ENV === 'production' ? '' : 'http://localhost:3001/dashboard')).trim();

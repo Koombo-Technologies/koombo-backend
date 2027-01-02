@@ -1,4 +1,4 @@
-// /home/richmond/Downloads/Uni-Mart/unimart-backend/src/routes/public.routes.js
+// Public Koombo catalog and seller routes.
 
 const express = require('express');
 const router = express.Router();
@@ -33,37 +33,28 @@ router.get('/health', (req, res) => {
 // Get all approved listings (with optional category filter)
 router.get('/listings', async (req, res) => {
   try {
-    const page = Math.min(Math.max(parseInt(req.query.page, 10) || 1, 1), 1000);
-    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 60);
-    const { category, search, sort = '-createdAt', brand, location } = req.query;
+    const { page = 1, limit = 20, category, search, sort = '-createdAt', maxPrice, brand, location } = req.query;
 
-    const maxPrice = Number(req.query.maxPrice);
-    const minPrice = Number(req.query.minPrice);
-
-    // The production data contains both legacy approved listings and newer
-    // active listings. Both states are visible; pending/draft/rejected/sold
-    // records must never enter the public catalog.
-    const query = { status: { $in: ['active', 'approved'] } };
-
-    if (category && String(category).toLowerCase() !== 'all') {
-      query.category = { $regex: `^${String(category).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' };
+    const query = { status: 'active', isActive: true };
+    
+    if (category && category !== 'all') {
+      query.category = category;
     }
-
-    if (Number.isFinite(maxPrice) && maxPrice > 0) query.price = { $lte: maxPrice };
-    if (Number.isFinite(minPrice) && minPrice >= 0) {
-      query.price = { ...(query.price || {}), $gte: minPrice };
+    
+    if (Number(maxPrice) > 0) {
+      query.price = { $lte: Number(maxPrice) };
     }
-
+    
     if (brand) {
-      query.brand = { $regex: String(brand).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
+      query.brand = { $regex: String(brand).replace(/[.*+?^${}()|[\\]\\]/g, '\\$&'), $options: 'i' };
     }
-
+    
     if (location) {
-      query.location = { $regex: String(location).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
+      query.location = { $regex: String(location).replace(/[.*+?^${}()|[\\]\\]/g, '\\$&'), $options: 'i' };
     }
 
     if (search) {
-      const escapedSearch = String(search).slice(0, 80).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const escapedSearch = String(search).replace(/[.*+?^${}()|[\\]\\]/g, '\\$&');
       query.$or = [
         { title: { $regex: escapedSearch, $options: 'i' } },
         { description: { $regex: escapedSearch, $options: 'i' } },
@@ -74,26 +65,26 @@ router.get('/listings', async (req, res) => {
       ];
     }
 
-    const allowedSort = ['-createdAt', 'createdAt', '-price', 'price', '-views', '-sales', '-featured'];
-    const sortValue = allowedSort.includes(String(sort)) ? String(sort) : '-createdAt';
+    const listings = await Listing.find(query)
+      .sort(sort)
+      .limit(parseInt(limit))
+      .skip((parseInt(page) - 1) * parseInt(limit));
 
-    const [listings, total] = await Promise.all([
-      Listing.find(query)
-        .sort(sortValue)
-        .limit(limit)
-        .skip((page - 1) * limit)
-        .lean(),
-      Listing.countDocuments(query),
-    ]);
+    const total = await Listing.countDocuments(query);
 
     res.json({
       success: true,
       data: listings,
-      pagination: { page, limit, total, pages: Math.ceil(total / limit) }
+      pagination: {
+        page: parseInt(page),
+        limit: parseInt(limit),
+        total,
+        pages: Math.ceil(total / parseInt(limit))
+      }
     });
   } catch (error) {
-    console.error('[publicCatalog] listing query failed:', error?.message || error);
-    res.status(500).json({ success: false, error: 'Unable to fetch listings.' });
+    console.error('Error fetching listings:', error);
+    res.status(500).json({ success: false, error: error.message });
   }
 });
 
@@ -323,9 +314,10 @@ router.get('/categories/:category', async (req, res) => {
 // Get single listing (increments view count)
 router.get('/listings/:id', async (req, res) => {
   try {
-    const listing = await Listing.findOne({
-      _id: req.params.id,
-      status: { $in: ['active', 'approved'] }
+    const listing = await Listing.findOne({ 
+      _id: req.params.id, 
+      status: 'active', 
+      isActive: true 
     });
     
     if (!listing) {

@@ -4,9 +4,9 @@ const jwt = require('jsonwebtoken');
 const HeroContent = require('../models/HeroContent');
 const upload = require('../middleware/upload');
 const cloudinary = require('../config/cloudinary');
+const { ADMIN_JWT_SECRET: JWT_SECRET } = require('../lib/authSecrets');
 
 const router = express.Router();
-const JWT_SECRET = process.env.ADMIN_JWT_SECRET || process.env.JWT_SECRET || process.env.BACKEND_SECRET;
 
 function getAdminUsers() {
   try {

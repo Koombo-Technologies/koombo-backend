@@ -2,6 +2,8 @@
 
 Existing Express and MongoDB backend for Koombo seller listings and Telegram operations.
 
+For Render, set the service root to this `backend` directory, use `npm ci` as the build command and `npm start` as the start command. Production serves `https://koombo-back.onrender.com`; local API development serves `http://localhost:5000`. See the repository-level README for required Render environment settings. The production `JWT_SECRET` must be configured out of band and must be at least 32 non-placeholder characters; the server intentionally refuses to start if it is missing or weak.
+
 ## Seller push notifications (Firebase Cloud Messaging)
 
 The seller PWA stores authenticated FCM tokens in MongoDB and sends them through Firebase Admin. In Firebase Console, enable Cloud Messaging and create a service-account key for project `koombo-3ae09`. Keep the downloaded private key out of source control and set the complete service-account JSON as the backend-only `FIREBASE_SERVICE_ACCOUNT_JSON` secret; set `FIREBASE_PROJECT_ID=koombo-3ae09` as well. The seller app needs the Web Push certificate key from Firebase Console in `NEXT_PUBLIC_FIREBASE_VAPID_KEY` (the local seller environment already has this setting). Restart both apps after changing environment settings. The existing VAPID/Web Push path remains the fallback when Admin credentials are unavailable.

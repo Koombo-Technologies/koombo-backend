@@ -19,7 +19,7 @@ const {
   createPaystackTransferReference,
   verifyPaystackWebhookSignature,
 } = require('../services/connectorLedgerService');
-const CONNECTOR_JWT_SECRET = process.env.CONNECTOR_JWT_SECRET || process.env.JWT_SECRET || 'dev-connector-secret';
+const { CONNECTOR_JWT_SECRET } = require('../lib/authSecrets');
 const { requireAdmin: requireAdminJwt } = require('./hero');
 
 function csvCell(value) {
